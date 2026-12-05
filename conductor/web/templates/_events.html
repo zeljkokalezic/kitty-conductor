@@ -1,0 +1,12 @@
+<ul class="feed">
+{% for e in events %}
+  <li class="{{ e.level }}">
+    <span class="when">{{ e.at|ago }}</span>
+    {% if e.wp %}<b>{{ e.wp }}</b>{% endif %}
+    {% if e.mission and not mission %}<span class="muted">{{ e.mission[:24] }}</span>{% endif %}
+    {{ e.message }}
+  </li>
+{% else %}
+  <li class="muted">Nothing yet.</li>
+{% endfor %}
+</ul>

@@ -1,0 +1,20 @@
+{% macro runs_table(list) %}
+<table class="grid runs">
+  <tbody>
+  {% for r in list %}
+    <tr>
+      <td><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td>
+      <td><a href="/m/{{ r.project }}/{{ r.mission }}" class="muted">{{ r.mission[:24] }}</a> <b>{{ r.wp }}</b></td>
+      <td>{{ r.kind if r.kind != 'primary' else r.role }}</td>
+      <td>{{ r.agent }}</td>
+      <td><span class="status {{ r.status }}">{{ r.status }}</span>
+        {% set tag = r.result.get('status') or r.result.get('verdict') %}{% if tag %}<span class="badge">{{ tag }}</span>{% endif %}</td>
+      <td class="num muted">{{ r.duration|dur }}</td>
+      <td class="num muted">{% if r.cost_usd %}${{ '%.2f'|format(r.cost_usd) }}{% endif %}</td>
+    </tr>
+  {% else %}
+    <tr><td class="muted">None.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}

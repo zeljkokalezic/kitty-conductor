@@ -1,0 +1,73 @@
+{% from "_runs.html" import runs_table %}
+<section>
+  <div class="section-head">
+    <h2>Missions</h2>
+    <form data-api action="/api/refresh"><button class="ghost">Rescan</button></form>
+  </div>
+  <table class="grid">
+    <thead><tr>
+      <th>Project</th><th>Mission</th>
+      {% for label, lanes in columns %}<th class="num">{{ label }}</th>{% endfor %}
+      <th>Autopilot</th><th></th>
+    </tr></thead>
+    <tbody>
+    {% for r in rows %}
+      {% set slug = r.mission.mission_slug %}
+      <tr>
+        <td class="muted">{{ r.project }}</td>
+        <td><a href="/m/{{ r.project }}/{{ slug }}">{{ r.mission.friendly_name or slug }}</a>
+          <div class="sub mono">{{ slug }}</div></td>
+        {% for label, lanes in columns %}
+          {% set n = namespace(v=0) %}
+          {% if r.snap %}{% for l in lanes %}{% set n.v = n.v + (r.snap.summary.get(l) or 0) %}{% endfor %}{% endif %}
+          <td class="num {{ 'zero' if not n.v }}">{{ n.v if r.snap else '…' }}</td>
+        {% endfor %}
+        <td>
+          <form data-api action="/api/autopilot">
+            <input type="hidden" name="project" value="{{ r.project }}">
+            <input type="hidden" name="mission" value="{{ slug }}">
+            <input type="hidden" name="enabled" value="{{ '0' if r.autopilot else '1' }}">
+            <button class="toggle {{ 'on' if r.autopilot }}">{{ 'On' if r.autopilot else 'Off' }}</button>
+          </form>
+        </td>
+        <td>
+          {% if r.ap_state == 'ready_for_accept' %}<span class="badge good">ready for accept</span>{% endif %}
+          {% if r.flags %}<span class="badge warn">{{ r.flags }} need you</span>{% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="10" class="muted">No missions found yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<div class="two">
+  <section>
+    <h2>Agents</h2>
+    <table class="grid">
+      <thead><tr><th>Agent</th><th>Binary</th><th>Role</th><th class="num">Slots</th><th>Health</th></tr></thead>
+      <tbody>
+      {% for name, a in cfg.agents.items() %}
+        <tr>
+          <td><b>{{ name }}</b></td>
+          <td class="mono">{{ a.binary }}</td>
+          <td>{% if cfg.routing.implement == name %}<span class="badge">implement</span>{% endif %}
+              {% if cfg.routing.review == name %}<span class="badge">review</span>{% endif %}</td>
+          <td class="num">{{ usage[name] }}/{{ a.max_parallel }}</td>
+          <td>{% set h = health.get(name) %}{% if h %}<span class="dot {{ 'ok' if h.ok else 'bad' }}"></span>{{ h.detail }}{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <h2>Running</h2>
+    {{ runs_table(active) }}
+    <h2>Recent runs</h2>
+    {{ runs_table(recent) }}
+  </section>
+  <section>
+    <h2>Activity</h2>
+    {% include "_events.html" %}
+  </section>
+</div>

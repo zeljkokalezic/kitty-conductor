@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block main %}
+<h1>Settings</h1>
+{% if saved %}<div class="banner good">Saved to conductor.yaml. Takes effect on the next tick.</div>{% endif %}
+{% if error %}<div class="banner bad">{{ error }}</div>{% endif %}
+<form method="post" action="/settings" class="settings">
+  <fieldset>
+    <legend>Routing</legend>
+    <label>Implementer
+      <select name="implement">{% for n in cfg.agents %}<option {{ 'selected' if cfg.routing.implement == n }}>{{ n }}</option>{% endfor %}</select>
+    </label>
+    <label>Reviewer
+      <select name="review">{% for n in cfg.agents %}<option {{ 'selected' if cfg.routing.review == n }}>{{ n }}</option>{% endfor %}</select>
+    </label>
+    <p class="muted">Implementer and reviewer must be different agents.</p>
+  </fieldset>
+  <fieldset>
+    <legend>Limits</legend>
+    <label>Max review rejections before blocking <input type="number" min="1" name="max_review_cycles" value="{{ cfg.limits.max_review_cycles }}"></label>
+    <label>Nudges per run before asking you <input type="number" min="0" name="max_nudges" value="{{ cfg.limits.max_nudges }}"></label>
+    <label>Run timeout (minutes) <input type="number" min="1" name="run_timeout_min" value="{{ cfg.limits.run_timeout_min }}"></label>
+    <label>Tick (seconds) <input type="number" min="2" name="tick_seconds" value="{{ cfg.limits.tick_seconds }}"></label>
+  </fieldset>
+  <button>Save</button>
+</form>
+<h2>Agent permissions (edit conductor.yaml)</h2>
+<dl class="facts">
+  <dt>Mode</dt><dd class="mono">{{ cfg.permissions.permission_mode }}</dd>
+  <dt>Implementer tools</dt><dd class="mono">{{ cfg.permissions.allowed_tools|join(', ') }}</dd>
+  <dt>Reviewer tools</dt><dd class="mono">{{ cfg.permissions.review_allowed_tools|join(', ') }} (Edit/Write denied)</dd>
+  <dt>spec-kitty policy</dt><dd class="mono">{{ cfg.policy.model_dump() }}</dd>
+</dl>
+{% endblock %}

@@ -1,0 +1,22 @@
+[project]
+name = "kitty-conductor"
+version = "0.1.0"
+description = "Thin orchestrator + dashboard on top of spec-kitty's orchestrator-api"
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.110", "uvicorn[standard]", "jinja2", "pyyaml", "pydantic>=2", "httpx", "python-multipart"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+kitty-conductor = "conductor.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["conductor*"]
+
+[tool.setuptools.package-data]
+"conductor.web" = ["templates/*.html", "static/*"]

@@ -1,0 +1,179 @@
+"""Adapter around the spec-kitty CLI. spec-kitty owns all WP state; we only call its commands."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import yaml
+
+LANES = ("planned", "claimed", "in_progress", "for_review", "in_review",
+         "approved", "done", "blocked", "canceled")
+
+
+class KittyError(Exception):
+    def __init__(self, code: str, message: str, data: dict | None = None):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.data = data or {}
+
+
+def parse_envelope(stdout: str) -> dict:
+    """Return the envelope's data, raising KittyError on failure."""
+    line = next((l for l in reversed(stdout.strip().splitlines()) if l.startswith("{")), None)
+    if line is None:
+        raise KittyError("NO_ENVELOPE", stdout.strip()[-2000:] or "empty output")
+    env = json.loads(line)
+    if not env.get("success"):
+        data = env.get("data") or {}
+        raise KittyError(env.get("error_code") or "UNKNOWN",
+                         data.get("message") or json.dumps(data)[:2000], data)
+    return env.get("data") or {}
+
+
+class Kitty:
+    def __init__(self, binary: str = "spec-kitty", timeout: int = 300):
+        self.binary = binary
+        self.timeout = timeout
+
+    def _run(self, project: Path, args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [self.binary, *args], cwd=cwd or project, capture_output=True, text=True,
+            timeout=self.timeout, stdin=subprocess.DEVNULL,
+        )
+
+    def api(self, project: Path, command: str, **opts: str | None) -> dict:
+        args = ["orchestrator-api", command]
+        for k, v in opts.items():
+            if v is not None:
+                args += [f"--{k.replace('_', '-')}", v]
+        return parse_envelope(self._run(project, args).stdout)
+
+    # ---- reads -------------------------------------------------------------
+    def missions(self, project: Path) -> list[dict]:
+        proc = self._run(project, ["dashboard", "--json"])
+        reg = json.loads(proc.stdout)
+        out = []
+        for mid in reg.get("display_order") or list(reg["missions"]):
+            m = dict(reg["missions"][mid])
+            meta = Path(m["feature_dir"]) / "meta.json"
+            if meta.exists():
+                m["friendly_name"] = json.loads(meta.read_text()).get("friendly_name")
+            out.append(m)
+        return out
+
+    def mission_state(self, project: Path, mission: str) -> dict:
+        return self.api(project, "mission-state", mission=mission)
+
+    def list_ready(self, project: Path, mission: str) -> list[str]:
+        data = self.api(project, "list-ready", mission=mission)
+        return [w["wp_id"] if isinstance(w, dict) else w for w in data.get("ready_work_packages", [])]
+
+    def resolve_workspace(self, project: Path, mission: str, wp: str) -> dict:
+        """Read-only: {workspace_path, prompt_path, lane_id, ...} for a WP that is already claimed."""
+        return self.api(project, "resolve-workspace", mission=mission, wp=wp)
+
+    def lane_map(self, project: Path, mission: str) -> dict[str, str]:
+        """WP id -> execution lane id. WPs in one lane share a worktree, so never run two at once."""
+        f = self.mission_dir(project, mission) / "lanes.json"
+        if not f.exists():
+            return {}
+        try:
+            data = json.loads(f.read_text())
+        except json.JSONDecodeError:
+            return {}
+        return {wp: lane["lane_id"] for lane in data.get("lanes", []) for wp in lane.get("wp_ids", [])}
+
+    def events_mtime(self, project: Path, mission: str) -> float:
+        f = self.mission_dir(project, mission) / "status.events.jsonl"
+        return f.stat().st_mtime if f.exists() else 0.0
+
+    @staticmethod
+    def mission_dir(project: Path, mission: str) -> Path:
+        return project / "kitty-specs" / mission
+
+    def wp_titles(self, project: Path, mission: str) -> dict[str, str]:
+        titles = {}
+        for f in sorted((self.mission_dir(project, mission) / "tasks").glob("WP*.md")):
+            text = f.read_text()
+            if text.startswith("---"):
+                try:
+                    fm = yaml.safe_load(text.split("---", 2)[1]) or {}
+                    titles[fm.get("work_package_id", f.stem[:4])] = fm.get("title", f.stem)
+                except yaml.YAMLError:
+                    pass
+        return titles
+
+    def wp_subtasks(self, project: Path, mission: str, wp: str) -> list[str]:
+        """The WP's authored subtask roster (frontmatter `subtasks:`), which spec-kitty's for_review gate checks."""
+        for f in (self.mission_dir(project, mission) / "tasks").glob(f"{wp}*.md"):
+            text = f.read_text()
+            if text.startswith("---"):
+                fm = yaml.safe_load(text.split("---", 2)[1]) or {}
+                if fm.get("work_package_id") == wp:
+                    return [str(t) for t in fm.get("subtasks") or []]
+        return []
+
+    def review_cycles(self, project: Path, mission: str) -> dict[str, int]:
+        """Rejections per WP, counted from the canonical event log (read only)."""
+        counts: dict[str, int] = {}
+        log = self.mission_dir(project, mission) / "status.events.jsonl"
+        if not log.exists():
+            return counts
+        for line in log.read_text().splitlines():
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rr = e.get("review_result") or {}
+            if rr.get("verdict") == "changes_requested" and e.get("wp_id"):
+                counts[e["wp_id"]] = counts.get(e["wp_id"], 0) + 1
+        return counts
+
+    # ---- writes: orchestrator-api only (docs/guides/how-to/collaboration/build-custom-orchestrator.md)
+    def start_implementation(self, project: Path, mission: str, wp: str, actor: str, policy: dict) -> dict:
+        """planned -> claimed -> in_progress; creates the lane worktree. Returns workspace_path, prompt_path, ..."""
+        return self.api(project, "start-implementation", mission=mission, wp=wp, actor=actor,
+                        policy=json.dumps(policy))
+
+    def start_review(self, project: Path, mission: str, wp: str, actor: str, policy: dict, review_ref: str) -> dict:
+        """for_review -> in_review."""
+        return self.api(project, "start-review", mission=mission, wp=wp, actor=actor,
+                        policy=json.dumps(policy), review_ref=review_ref)
+
+    def mark_subtasks_done(self, project: Path, mission: str, wp: str) -> list[str]:
+        """Record the WP's subtasks as done (event-sourced). In 3.2.7 the for_review gate ignores
+        `--subtasks-complete` and infers completion from these events, and orchestrator-api has no
+        subtask command, so this one step uses the host CLI."""
+        ids = self.wp_subtasks(project, mission, wp)
+        if not ids:
+            return []
+        proc = self._run(project, ["agent", "tasks", "mark-status", *ids, "--status", "done",
+                                   "--mission", mission, "--json"])
+        if proc.returncode != 0:
+            raise KittyError("MARK_STATUS_FAILED", (proc.stdout + proc.stderr).strip()[-1500:])
+        return ids
+
+    def submit_for_review(self, project: Path, mission: str, wp: str, actor: str, policy: dict, note: str) -> dict:
+        """in_progress -> for_review. spec-kitty's commit gate rejects it if the lane has no commits."""
+        args = ["orchestrator-api", "transition", "--mission", mission, "--wp", wp, "--to", "for_review",
+                "--actor", actor, "--policy", json.dumps(policy), "--note", note,
+                "--subtasks-complete", "--implementation-evidence-present"]
+        return parse_envelope(self._run(project, args).stdout)
+
+    def record_verdict(self, project: Path, mission: str, wp: str, actor: str, policy: dict,
+                       verdict: str, review_ref: str, feedback_path: Path | None, note: str) -> dict:
+        """in_review -> approved, or -> in_progress (rework) with the structured review result."""
+        result = {"reviewer": actor, "verdict": verdict, "reference": review_ref}
+        if feedback_path:
+            result["feedback_path"] = str(feedback_path)
+        to = "approved" if verdict == "approved" else "in_progress"
+        return self.api(project, "transition", mission=mission, wp=wp, to=to, actor=actor,
+                        policy=json.dumps(policy), review_ref=review_ref,
+                        review_result_json=json.dumps(result), note=note)
+
+    def transition(self, project: Path, mission: str, wp: str, to: str, actor: str, note: str | None = None) -> dict:
+        """Lanes that need no policy (blocked, planned, canceled)."""
+        return self.api(project, "transition", mission=mission, wp=wp, to=to, actor=actor, note=note)

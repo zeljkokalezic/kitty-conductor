@@ -1,0 +1,40 @@
+# Kitty Conductor configuration. Routing and limits can also be edited from /settings.
+projects:
+  - path: /mnt/data/experiments/saltline
+
+agents:
+  claude-strata:              # Claude Code against the local model loaded in the Strata app
+    binary: claude-strata
+    health: strata            # don't dispatch unless a Strata model is loaded
+    max_parallel: 1           # one local model
+  claude:
+    binary: claude
+    max_parallel: 2
+
+routing:
+  implement: claude-strata
+  review: claude              # must differ from implement
+
+limits:
+  max_review_cycles: 3        # rejections before the WP is moved to blocked
+  max_nudges: 1               # session resumes before a WP is flagged for you
+  run_timeout_min: 60
+  tick_seconds: 5
+
+permissions:                  # no bypass flags: acceptEdits + explicit allowlists
+  permission_mode: acceptEdits
+  allowed_tools: [Read, Edit, Write, Glob, Grep, TodoWrite,
+                  "Bash(git *)", "Bash(npm *)", "Bash(npx *)", "Bash(node *)",
+                  "Bash(ls *)", "Bash(cat *)", "Bash(spec-kitty agent tasks status *)"]
+  review_allowed_tools: [Read, Glob, Grep,
+                         "Bash(git log *)", "Bash(git diff *)", "Bash(git show *)", "Bash(git status *)",
+                         "Bash(npm test *)", "Bash(npm run *)", "Bash(npx *)", "Bash(node *)", "Bash(ls *)"]
+
+policy:                       # recorded by spec-kitty on every transition (orchestrator-api --policy)
+  orchestrator_id: kitty-conductor
+  approval_mode: allowlist
+  sandbox_mode: workspace_write
+  network_mode: enabled
+
+data_dir: .conductor          # sqlite db, run logs, review feedback
+port: 9300

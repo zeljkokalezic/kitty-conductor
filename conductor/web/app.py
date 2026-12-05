@@ -1,0 +1,289 @@
+"""FastAPI dashboard: server-rendered partials, refreshed over SSE, with POST actions."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from .. import config as config_mod
+from ..agents import render_event
+from ..kitty import Kitty, KittyError
+from ..runner import Runner
+from ..scheduler import Scheduler
+from ..state import State
+
+HERE = Path(__file__).parent
+COLUMNS = [
+    ("planned", ("planned",)),
+    ("in progress", ("claimed", "in_progress")),
+    ("for review", ("for_review",)),
+    ("in review", ("in_review",)),
+    ("approved", ("approved", "done")),
+    ("blocked", ("blocked", "canceled")),
+]
+
+
+def _ago(ts: float | None) -> str:
+    if not ts:
+        return ""
+    s = int(time.time() - ts)
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{s // n}{unit} ago"
+    return f"{s}s ago"
+
+
+def _dur(sec: float | None) -> str:
+    if sec is None:
+        return ""
+    sec = int(sec)
+    return f"{sec // 3600}h{sec % 3600 // 60:02d}m" if sec >= 3600 else f"{sec // 60}m{sec % 60:02d}s"
+
+
+def create_app(cfg_path: Path) -> FastAPI:
+    cfg = config_mod.load(cfg_path)
+    state = State(cfg.data_dir / "conductor.db")
+    kitty = Kitty(cfg.spec_kitty)
+    runner = Runner(state, cfg.data_dir)
+    sched = Scheduler(cfg, cfg_path, state, kitty, runner)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await sched.refresh_missions(force=True)
+        task = asyncio.create_task(sched.run_forever())
+        yield
+        task.cancel()
+
+    app = FastAPI(title="Kitty Conductor", lifespan=lifespan)
+    app.state.sched = sched
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    tpl = Jinja2Templates(directory=HERE / "templates")
+    tpl.env.filters["ago"] = _ago
+    tpl.env.filters["dur"] = _dur
+    tpl.env.globals["columns"] = COLUMNS
+
+    def ctx(request: Request, **kw) -> dict:
+        return {"request": request, "cfg": sched.cfg, "health": sched.health, **kw}
+
+    def ok(**kw) -> JSONResponse:
+        return JSONResponse({"ok": True, **kw})
+
+    def fail(msg: str, status: int = 400) -> JSONResponse:
+        return JSONResponse({"ok": False, "error": msg}, status_code=status)
+
+    def _check(project: str) -> None:
+        try:
+            sched.cfg.project(project)
+        except KeyError:
+            raise HTTPException(404, f"unknown project {project}")
+
+    # ---- pages ---------------------------------------------------------------
+    @app.get("/", response_class=HTMLResponse)
+    async def overview(request: Request):
+        return tpl.TemplateResponse(request, "overview.html", ctx(request))
+
+    @app.get("/m/{project}/{mission}", response_class=HTMLResponse)
+    async def board(request: Request, project: str, mission: str):
+        _check(project)
+        return tpl.TemplateResponse(request, "board.html", ctx(request, project=project, mission=mission))
+
+    @app.get("/runs/{run_id}", response_class=HTMLResponse)
+    async def run_page(request: Request, run_id: int):
+        run = state.run(run_id)
+        if not run:
+            raise HTTPException(404)
+        return tpl.TemplateResponse(request, "run.html", ctx(request, run=run))
+
+    @app.get("/runs/{run_id}/prompt", response_class=PlainTextResponse)
+    async def run_prompt(run_id: int):
+        f = runner.runs_dir / f"{run_id}.prompt.md"
+        if not f.exists():
+            raise HTTPException(404)
+        return f.read_text()
+
+    @app.get("/settings", response_class=HTMLResponse)
+    async def settings_page(request: Request):
+        return tpl.TemplateResponse(request, "settings.html", ctx(request, saved=False, error=None))
+
+    @app.post("/settings", response_class=HTMLResponse)
+    async def settings_save(request: Request, implement: str = Form(...), review: str = Form(...),
+                            max_review_cycles: int = Form(...), run_timeout_min: int = Form(...),
+                            tick_seconds: int = Form(...), max_nudges: int = Form(...)):
+        error = None
+        try:
+            new = config_mod.save_routing_and_limits(
+                cfg_path, config_mod.Routing(implement=implement, review=review),
+                config_mod.Limits(max_review_cycles=max_review_cycles, run_timeout_min=run_timeout_min,
+                                  tick_seconds=max(2, tick_seconds), max_nudges=max_nudges))
+            sched.cfg.routing, sched.cfg.limits = new.routing, new.limits
+            state.log(f"settings saved: implement={implement}, review={review}")
+        except Exception as e:
+            error = str(e)
+        return tpl.TemplateResponse(request, "settings.html", ctx(request, saved=error is None, error=error))
+
+    # ---- partials ------------------------------------------------------------
+    @app.get("/p/overview", response_class=HTMLResponse)
+    async def p_overview(request: Request):
+        rows = []
+        for p in sched.cfg.projects:
+            for m in sched.missions.get(p.name, []):
+                slug = m["mission_slug"]
+                snap = sched.snapshots.get((p.name, slug))
+                enabled, ap_state = state.autopilot(p.name, slug)
+                rows.append({"project": p.name, "mission": m, "snap": snap, "autopilot": enabled,
+                             "ap_state": ap_state, "flags": len(state.flags(p.name, slug))})
+        active = state.runs(active=True)
+        usage = {a: sum(1 for r in active if r.agent == a) for a in sched.cfg.agents}
+        return tpl.TemplateResponse(request, "_overview.html", ctx(
+            request, rows=rows, active=active, usage=usage, events=state.events(40),
+            recent=state.runs(active=False, limit=15)))
+
+    @app.get("/p/board/{project}/{mission}", response_class=HTMLResponse)
+    async def p_board(request: Request, project: str, mission: str):
+        _check(project)
+        snap = await sched.snapshot(project, mission)
+        flags = state.flags(project, mission)
+        enabled, ap_state = state.autopilot(project, mission)
+        cards = {}
+        for w in snap.wps:
+            runs = state.runs(project=project, mission=mission, wp=w.wp_id, limit=10)
+            latest = runs[0] if runs else None
+            external = ((w.lane in ("claimed", "in_progress") and latest is None)
+                        or (w.lane == "in_review" and (latest is None or latest.role != "review")))
+            cards[w.wp_id] = {"w": w, "runs": runs, "latest": latest, "flag": flags.get(w.wp_id),
+                              "external": external}
+        return tpl.TemplateResponse(request, "_board.html", ctx(
+            request, project=project, mission=mission, snap=snap, cards=cards, autopilot=enabled,
+            ap_state=ap_state, events=state.events(30, project, mission),
+            project_path=sched.project_path(project)))
+
+    # ---- live updates --------------------------------------------------------
+    @app.get("/sse/ticks")
+    async def sse_ticks(request: Request):
+        async def gen():
+            v = sched.version
+            yield f"data: {v}\n\n"
+            while not await request.is_disconnected():
+                nv = await sched.wait_change(v, timeout=15)
+                yield f"data: {nv}\n\n" if nv != v else ": keepalive\n\n"
+                v = nv
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    @app.get("/sse/runs/{run_id}")
+    async def sse_run(request: Request, run_id: int):
+        run = state.run(run_id)
+        if not run:
+            raise HTTPException(404)
+        path = runner.log_path(run_id)
+
+        async def gen():
+            pos, buf = 0, ""
+            while not await request.is_disconnected():
+                if path.exists():
+                    with path.open("r", errors="replace") as fh:
+                        fh.seek(pos)
+                        chunk = fh.read()
+                        pos = fh.tell()
+                    buf += chunk
+                    *lines, buf = buf.split("\n")
+                    for line in lines:
+                        item = render_event(line)
+                        if item:
+                            yield f"data: {json.dumps(item)}\n\n"
+                r = state.run(run_id)
+                if r and not r.active and not chunk_pending(path, pos):
+                    yield f"event: end\ndata: {json.dumps({'status': r.status, 'error': r.error})}\n\n"
+                    return
+                await asyncio.sleep(0.7)
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    def chunk_pending(path: Path, pos: int) -> bool:
+        return path.exists() and path.stat().st_size > pos
+
+    # ---- actions -------------------------------------------------------------
+    async def _guard(coro):
+        try:
+            result = await coro
+        except KittyError as e:
+            return fail(f"{e.code}: {e.message}")
+        except (KeyError, ValueError) as e:
+            return fail(str(e))
+        await sched.bump()
+        return ok(result=result)
+
+    @app.post("/api/autopilot")
+    async def api_autopilot(project: str = Form(...), mission: str = Form(...), enabled: str = Form(...)):
+        _check(project)
+        on = enabled == "1"
+        state.set_autopilot(project, mission, on)
+        state.log(f"autopilot {'on' if on else 'off'}", project=project, mission=mission)
+        await sched.bump()
+        return ok()
+
+    @app.post("/api/dispatch")
+    async def api_dispatch(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
+                           role: str = Form(...), agent: str = Form(...)):
+        _check(project)
+        if role not in ("implement", "review") or agent not in sched.cfg.agents:
+            return fail("bad role or agent")
+        state.clear_flag(project, mission, wp)
+        return await _guard(sched.dispatch(project, mission, wp, role, agent))
+
+    @app.post("/api/adopt")
+    async def api_adopt(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
+                        agent: str = Form(...)):
+        _check(project)
+        if agent not in sched.cfg.agents:
+            return fail("unknown agent")
+        return await _guard(sched.adopt(project, mission, wp, agent))
+
+    @app.post("/api/retry")
+    async def api_retry(project: str = Form(...), mission: str = Form(...), wp: str = Form(...)):
+        _check(project)
+        latest = state.latest_run(project, mission, wp)
+        if not latest or latest.active:
+            return fail("no finished run to resume")
+        flag = state.flags(project, mission).get(wp)
+        state.clear_flag(project, mission, wp)
+        problem = f"the orchestrator stopped on this problem: {flag['reason']}" if flag else "please continue."
+        return await _guard(sched.nudge(project, mission, wp, latest.id, problem))
+
+    @app.post("/api/runs/{run_id}/stop")
+    async def api_stop(run_id: int):
+        await asyncio.to_thread(runner.stop, run_id, "stopped from dashboard")
+        r = state.run(run_id)
+        if r:
+            state.log(f"run #{run_id} stopped", level="warn", project=r.project, mission=r.mission, wp=r.wp)
+        await sched.bump()
+        return ok()
+
+    @app.post("/api/flags/clear")
+    async def api_clear(project: str = Form(...), mission: str = Form(...), wp: str = Form(...)):
+        state.clear_flag(project, mission, wp)
+        state.log("flag dismissed", project=project, mission=mission, wp=wp)
+        await sched.bump()
+        return ok()
+
+    @app.post("/api/unblock")
+    async def api_unblock(project: str = Form(...), mission: str = Form(...), wp: str = Form(...)):
+        _check(project)
+        return await _guard(sched.unblock(project, mission, wp))
+
+    @app.post("/api/refresh")
+    async def api_refresh():
+        await sched.refresh_missions(force=True)
+        for key in list(sched.snapshots):
+            sched.invalidate(*key)
+        await sched.bump()
+        return ok()
+
+    return app

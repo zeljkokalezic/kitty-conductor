@@ -1,0 +1,214 @@
+"""Conductor's own state: runs, autopilot flags, WP flags and the activity feed.
+
+Nothing here duplicates spec-kitty's lane state; lanes are always read from spec-kitty.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  role TEXT NOT NULL,              -- implement | review
+  kind TEXT NOT NULL DEFAULT 'primary',   -- primary | nudge | adopt
+  parent_id INTEGER,
+  agent TEXT NOT NULL,
+  status TEXT NOT NULL,            -- running | succeeded | failed | killed | lost
+  pid INTEGER, session_id TEXT, workspace TEXT, prompt_file TEXT,
+  log_path TEXT, cmd TEXT,
+  exit_code INTEGER, cost_usd REAL, summary TEXT, error TEXT,
+  outcome TEXT,                    -- JSON parsed from the agent's final tag
+  meta TEXT,                       -- JSON: branch, base ref, review_ref, cycle
+  started_at REAL NOT NULL, ended_at REAL
+);
+CREATE INDEX IF NOT EXISTS runs_wp ON runs(project, mission, wp);
+CREATE TABLE IF NOT EXISTS autopilot (
+  project TEXT NOT NULL, mission TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'idle',  -- idle | running | ready_for_accept
+  PRIMARY KEY (project, mission)
+);
+CREATE TABLE IF NOT EXISTS wp_flags (
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  flag TEXT NOT NULL, reason TEXT, at REAL NOT NULL,
+  PRIMARY KEY (project, mission, wp)
+);
+CREATE TABLE IF NOT EXISTS wp_allowance (
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  forgiven INTEGER NOT NULL,       -- rejections forgiven by an Unblock
+  PRIMARY KEY (project, mission, wp)
+);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at REAL NOT NULL, level TEXT NOT NULL,
+  project TEXT, mission TEXT, wp TEXT, message TEXT NOT NULL
+);
+"""
+
+ACTIVE = "running"
+
+
+@dataclass
+class Run:
+    id: int
+    project: str
+    mission: str
+    wp: str
+    role: str
+    kind: str
+    parent_id: int | None
+    agent: str
+    status: str
+    pid: int | None
+    session_id: str | None
+    workspace: str | None
+    prompt_file: str | None
+    log_path: str | None
+    cmd: str | None
+    exit_code: int | None
+    cost_usd: float | None
+    summary: str | None
+    error: str | None
+    outcome: str | None
+    meta: str | None
+    started_at: float
+    ended_at: float | None
+
+    @property
+    def active(self) -> bool:
+        return self.status == ACTIVE
+
+    @property
+    def duration(self) -> float:
+        return (self.ended_at or time.time()) - self.started_at
+
+    @property
+    def result(self) -> dict:
+        return json.loads(self.outcome) if self.outcome else {}
+
+    @property
+    def info(self) -> dict:
+        return json.loads(self.meta) if self.meta else {}
+
+    @property
+    def argv(self) -> list[str]:
+        return json.loads(self.cmd) if self.cmd else []
+
+
+class State:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._lock = threading.Lock()
+        with self._lock:
+            self._db.executescript(SCHEMA)
+
+    def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._db.execute(sql, args).fetchall()
+
+    def _x(self, sql: str, args: tuple = ()) -> int:
+        with self._lock:
+            return self._db.execute(sql, args).lastrowid
+
+    # ---- runs --------------------------------------------------------------
+    def add_run(self, **f) -> int:
+        f.setdefault("started_at", time.time())
+        f.setdefault("status", ACTIVE)
+        for k in ("cmd", "meta", "outcome"):
+            if k in f and f[k] is not None and not isinstance(f[k], str):
+                f[k] = json.dumps(f[k])
+        cols = ", ".join(f)
+        return self._x(f"INSERT INTO runs ({cols}) VALUES ({', '.join('?' * len(f))})", tuple(f.values()))
+
+    def update_run(self, run_id: int, **f) -> None:
+        for k in ("cmd", "meta", "outcome"):
+            if k in f and f[k] is not None and not isinstance(f[k], str):
+                f[k] = json.dumps(f[k])
+        sets = ", ".join(f"{k} = ?" for k in f)
+        self._x(f"UPDATE runs SET {sets} WHERE id = ?", (*f.values(), run_id))
+
+    def run(self, run_id: int) -> Run | None:
+        rows = self._q("SELECT * FROM runs WHERE id = ?", (run_id,))
+        return Run(**dict(rows[0])) if rows else None
+
+    def runs(self, *, project: str | None = None, mission: str | None = None, wp: str | None = None,
+             active: bool | None = None, limit: int = 200) -> list[Run]:
+        where, args = [], []
+        for col, val in (("project", project), ("mission", mission), ("wp", wp)):
+            if val is not None:
+                where.append(f"{col} = ?")
+                args.append(val)
+        if active is not None:
+            where.append("status = ?" if active else "status != ?")
+            args.append(ACTIVE)
+        sql = "SELECT * FROM runs" + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY id DESC LIMIT ?"
+        return [Run(**dict(r)) for r in self._q(sql, (*args, limit))]
+
+    def latest_run(self, project: str, mission: str, wp: str) -> Run | None:
+        r = self.runs(project=project, mission=mission, wp=wp, limit=1)
+        return r[0] if r else None
+
+    def nudges_since_primary(self, project: str, mission: str, wp: str) -> int:
+        n = 0
+        for r in self.runs(project=project, mission=mission, wp=wp, limit=50):
+            if r.kind != "nudge":
+                break
+            n += 1
+        return n
+
+    # ---- autopilot ---------------------------------------------------------
+    def autopilot(self, project: str, mission: str) -> tuple[bool, str]:
+        rows = self._q("SELECT enabled, state FROM autopilot WHERE project=? AND mission=?", (project, mission))
+        return (bool(rows[0]["enabled"]), rows[0]["state"]) if rows else (False, "idle")
+
+    def set_autopilot(self, project: str, mission: str, enabled: bool, state: str | None = None) -> None:
+        st = state or ("running" if enabled else "idle")
+        self._x(
+            "INSERT INTO autopilot (project, mission, enabled, state) VALUES (?,?,?,?) "
+            "ON CONFLICT(project, mission) DO UPDATE SET enabled=excluded.enabled, state=excluded.state",
+            (project, mission, int(enabled), st),
+        )
+
+    # ---- flags -------------------------------------------------------------
+    def flags(self, project: str, mission: str) -> dict[str, dict]:
+        rows = self._q("SELECT wp, flag, reason, at FROM wp_flags WHERE project=? AND mission=?", (project, mission))
+        return {r["wp"]: dict(r) for r in rows}
+
+    def set_flag(self, project: str, mission: str, wp: str, flag: str, reason: str) -> None:
+        self._x("INSERT OR REPLACE INTO wp_flags VALUES (?,?,?,?,?,?)",
+                (project, mission, wp, flag, reason, time.time()))
+
+    def clear_flag(self, project: str, mission: str, wp: str) -> None:
+        self._x("DELETE FROM wp_flags WHERE project=? AND mission=? AND wp=?", (project, mission, wp))
+
+    def forgiven(self, project: str, mission: str) -> dict[str, int]:
+        rows = self._q("SELECT wp, forgiven FROM wp_allowance WHERE project=? AND mission=?", (project, mission))
+        return {r["wp"]: r["forgiven"] for r in rows}
+
+    def forgive(self, project: str, mission: str, wp: str, count: int) -> None:
+        self._x("INSERT OR REPLACE INTO wp_allowance VALUES (?,?,?,?)", (project, mission, wp, count))
+
+    # ---- activity feed -----------------------------------------------------
+    def log(self, message: str, *, level: str = "info", project: str | None = None,
+            mission: str | None = None, wp: str | None = None) -> None:
+        self._x("INSERT INTO events (at, level, project, mission, wp, message) VALUES (?,?,?,?,?,?)",
+                (time.time(), level, project, mission, wp, message))
+
+    def events(self, limit: int = 50, project: str | None = None, mission: str | None = None) -> list[dict]:
+        if mission:
+            rows = self._q("SELECT * FROM events WHERE project=? AND mission=? ORDER BY id DESC LIMIT ?",
+                           (project, mission, limit))
+        else:
+            rows = self._q("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]

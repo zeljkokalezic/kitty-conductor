@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Kitty Conductor{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">Kitty Conductor</a>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/settings">Settings</a>
+    </nav>
+    <div class="health">
+      {% for name, h in health.items() %}
+        <span class="pill {{ 'ok' if h.ok else 'bad' }}" title="{{ h.detail }}">{{ name }} · {{ h.detail }}</span>
+      {% endfor %}
+    </div>
+  </header>
+  <main>{% block main %}{% endblock %}</main>
+  <div id="toast" hidden></div>
+</body>
+</html>
