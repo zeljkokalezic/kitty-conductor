@@ -610,3 +610,27 @@ def test_bulk_edit_inference_refusal_becomes_an_acknowledgeable_flag(tmp_path):
             pass
     seen = (tmp_path / "args").read_text().splitlines()
     assert seen[0].endswith("--acknowledge-not-bulk-edit") and "acknowledge" not in seen[1]
+
+
+def test_dispatch_flags_bulk_edit_and_passes_the_acknowledgement(tmp_path, cfg):
+    import asyncio
+    from conductor.kitty import KittyError
+    from conductor.runner import Runner
+    from conductor.scheduler import BULK_EDIT_FLAG, NOT_BULK_EDIT, Scheduler
+    cfg.data_dir = tmp_path / "data"
+    st = State(tmp_path / "db")
+    calls = []
+
+    class FakeKitty(Kitty):
+        def action(self, project, mission, wp, role, agent, timeout=1800, not_bulk_edit=False):
+            calls.append(not_bulk_edit)
+            raise KittyError("ACTION_FAILED", "Bulk Edit Inference Warning │ Matched: 'rename' (2pt) │")
+
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, FakeKitty(), Runner(st, cfg.data_dir))
+    proj = cfg.projects[0].name
+    assert asyncio.run(sch.implement(proj, "m", "WP01", "claude")) is None
+    assert st.flags(proj, "m")["WP01"]["reason"].startswith(BULK_EDIT_FLAG)
+    asyncio.run(sch.acknowledge_not_bulk_edit(proj, "m"))
+    assert "WP01" not in st.flags(proj, "m") and NOT_BULK_EDIT in st.approvals(proj, "m")
+    asyncio.run(sch.implement(proj, "m", "WP01", "claude"))
+    assert calls == [False, True]

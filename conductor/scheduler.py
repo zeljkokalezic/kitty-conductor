@@ -282,10 +282,10 @@ class Scheduler:
                 pass
             return self.version
 
-    async def _kitty(self, fn, *args):
+    async def _kitty(self, fn, *args, **kwargs):
         """Run a state-changing spec-kitty call, serialized (each one commits to git)."""
         async with self._write_lock:
-            return await asyncio.to_thread(fn, *args)
+            return await asyncio.to_thread(fn, *args, **kwargs)
 
     # ---- reads ---------------------------------------------------------------
     async def refresh_missions(self, force: bool = False, max_age: float = 60) -> None:
