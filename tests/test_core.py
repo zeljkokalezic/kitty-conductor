@@ -369,3 +369,141 @@ def test_message_resumes_agent_session_and_reopens_blocked_wp(tmp_path, cfg):
     st.add_message("p", "m", "WP05", "done")
     asyncio.run(sch.deliver_messages())
     assert [m["status"] for m in st.messages(wp="WP05")][0] == "pending"
+
+
+# ---- mission pipeline -------------------------------------------------------------------------
+from conductor import pipeline as pl
+from conductor.config import Gates
+
+
+def st_(**kw):
+    return pl.MissionStatus(**kw)
+
+
+DESIGNED = dict(spec=True, plan=True, tasks=True, analysis=True, wps_total=2)
+
+
+def np_(st, approvals=(), latest=None, flags=None, gates=None):
+    return pl.next_phase(st, set(approvals), gates or Gates(), latest or {}, flags or {})
+
+
+def test_pipeline_walks_the_phases_in_order():
+    assert np_(st_()).__dict__ == pl.PhaseAction("dispatch", "specify").__dict__
+    a = np_(st_(spec=True, plan=True, tasks=True), approvals={"after:specify", "after:plan", "after:tasks"})
+    assert (a.kind, a.phase) == ("dispatch", "analyze")
+    assert np_(st_(**DESIGNED)).kind == "build"
+    done = dict(DESIGNED, wps_approved=2)
+    assert (np_(st_(**done)).kind, np_(st_(**done)).phase) == ("dispatch", "accept")
+    merged = dict(done, wps_done=2, accepted=True)
+    assert np_(st_(**merged)).phase == "mission-review"
+    assert np_(st_(**merged, review_report=True)).phase == "retrospective"
+    assert np_(st_(**merged, review_report=True, retrospective=True)).kind == "complete"
+
+
+def test_design_gates_wait_for_approval():
+    a = np_(st_(spec=True))
+    assert (a.kind, a.phase, a.reason) == ("gate", "plan", "after:specify")
+    assert np_(st_(spec=True), approvals={"after:specify"}).kind == "dispatch"
+    a = np_(st_(spec=True, plan=True), approvals={"after:specify"})
+    assert a.reason == "after:plan"
+    # a mission already past a gate (designed outside the conductor) is not stopped by it
+    assert np_(st_(**DESIGNED)).kind == "build"
+
+
+def test_merge_gate_after_accept():
+    accepted = dict(DESIGNED, wps_approved=2, accepted=True)
+    a = np_(st_(**accepted))
+    assert (a.kind, a.phase, a.reason) == ("gate", "merge", "before:merge")
+    assert (np_(st_(**accepted), approvals={"before:merge"}).kind) == "dispatch"
+    # fully autonomous config: no gates at all
+    free = Gates(pause_after=[], pause_before=[])
+    assert np_(st_(spec=True), gates=free).kind == "dispatch"
+
+
+def test_questions_and_ended_runs_wait_for_the_human():
+    r = run(role="specify", wp="specify", agent="claude")
+    a = np_(st_(), latest={"specify": r})
+    assert (a.kind, a.phase) == ("flag", "specify")  # stopped to ask: no auto-nudge
+    assert np_(st_(), latest={"specify": run(role="specify", status="running")}).kind == "wait"
+    d = np_(st_(spec=True, open_decisions=[{"decision_id": "X", "origin": "plan"}]), approvals={"after:specify"})
+    assert (d.kind, d.phase) == ("flag", "plan")
+    assert np_(st_(), latest={"specify": r}, flags={"specify": {"reason": "r"}}).kind == "wait"
+
+
+def test_phase_routing_and_no_push(tmp_path):
+    from conductor.config import Routing
+    rt = Routing(implement="strata", review="claude")
+    assert rt.for_phase("specify") == "claude" and rt.for_phase("retrospective") == "claude"
+    ad = ClaudeAdapter(AgentCfg(binary="claude"), Permissions())
+    for role in ("implement", "review", "specify", "accept", "merge"):
+        argv = ad.start(role, "p", Path("/w"), "sid").argv
+        deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
+        assert "Bash(git push*)" in deny
+        assert ("Bash(spec-kitty merge*)" in deny) == (role != "merge")
+
+
+def test_draft_adoption_moves_everything_to_the_slug(tmp_path):
+    st = State(tmp_path / "db")
+    did = st.add_draft("p", "add mul", "claude", ["old-mission"])
+    rid = st.add_run(project="p", mission=f"draft-{did}", wp="specify", role="specify", agent="claude")
+    st.add_message("p", f"draft-{did}", "specify", "yes, integers only")
+    st.set_flag("p", f"draft-{did}", "specify", "needs_human", "waiting")
+    st.adopt_draft(did, "p", "mul-01ABC")
+    assert st.run(rid).mission == "mul-01ABC"
+    assert st.messages(mission="mul-01ABC")[0]["text"] == "yes, integers only"
+    assert "specify" in st.flags("p", "mul-01ABC")
+    assert st.drafts(pending=True) == [] and st.drafts()[0]["mission"] == "mul-01ABC"
+
+
+def test_no_gate_or_dispatch_while_any_phase_agent_works():
+    # spec.md already exists (scaffold or mid-interview) while the specify agent is still running
+    busy = run(role="specify", wp="specify", agent="claude", status="running")
+    a = np_(st_(spec=True), latest={"specify": busy, "plan": None})
+    assert (a.kind, a.phase) == ("wait", "specify")
+
+
+def test_unconfirmed_phase_flags_when_ungated_and_warns_when_gated():
+    free = Gates(pause_after=[], pause_before=[])
+    a = np_(st_(spec=True, unconfirmed={"specify"}), gates=free)
+    assert (a.kind, a.phase) == ("flag", "specify")
+    assert np_(st_(spec=True), gates=free).kind == "dispatch"
+    assert np_(st_(spec=True, unconfirmed={"specify"})).reason == "after:specify"  # your gate decides
+
+
+def test_accept_waits_for_a_wp_run_still_finishing():
+    approved = dict(DESIGNED, wps_approved=2)
+    reviewer = run(role="review", agent="claude", status="running")
+    a = np_(st_(**approved), latest={"build": reviewer})
+    assert a.kind == "wait"
+
+
+def test_mission_is_done_only_when_no_agent_is_still_working():
+    everything = dict(DESIGNED, wps_approved=2, wps_done=2, accepted=True, review_report=True, retrospective=True)
+    still = run(role="mission-review", wp="mission-review", status="running")
+    assert np_(st_(**everything), latest={"mission-review": still}).kind == "wait"
+    assert np_(st_(**everything)).kind == "complete"
+
+
+def test_draft_is_adopted_after_specify_and_follows_a_recreated_mission(tmp_path, cfg):
+    import asyncio
+    from conductor.kitty import Kitty
+    from conductor.runner import Runner
+    from conductor.scheduler import Scheduler
+    cfg.data_dir = tmp_path / "data"
+    st = State(tmp_path / "db")
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
+    proj = cfg.projects[0].name
+    sch.project_path = lambda project: tmp_path
+    sch.kitty.meta = lambda path, slug: {"created_at": {"m-coord": "1", "m-lanes": "2"}.get(slug, "")}
+    did = st.add_draft(proj, "add mul", "claude", ["old"])
+    rid = st.add_run(project=proj, mission=f"draft-{did}", wp="specify", role="specify", agent="claude")
+    sch.missions = {proj: [{"mission_slug": "old"}, {"mission_slug": "m-coord"}]}
+    asyncio.run(sch.draft_step(st.drafts()[0]))
+    assert st.drafts()[0]["mission"] is None  # specify still running: don't adopt mid-run
+    st.update_run(rid, status="succeeded")
+    asyncio.run(sch.draft_step(st.drafts()[0]))
+    assert st.drafts()[0]["mission"] == "m-coord" and st.run(rid).mission == "m-coord"
+    # the agent deleted m-coord and recreated the mission as m-lanes
+    sch.missions = {proj: [{"mission_slug": "old"}, {"mission_slug": "m-lanes"}]}
+    asyncio.run(sch.draft_step(st.drafts()[0]))
+    assert st.drafts()[0]["mission"] == "m-lanes" and st.run(rid).mission == "m-lanes"

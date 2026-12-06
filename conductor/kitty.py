@@ -193,6 +193,46 @@ class Kitty:
                               cwd=project, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return parse_action_output(proc.returncode, proc.stdout, proc.stderr)
 
+    # ---- mission lifecycle (read-only) ------------------------------------------
+    def meta(self, project: Path, mission: str) -> dict:
+        try:
+            return json.loads((self.mission_dir(project, mission) / "meta.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def decisions(self, project: Path, mission: str, status: str | None = "open") -> list[dict]:
+        """Decision Moments from the mission's ledger (what `design-status` reports as open_decisions),
+        with question and options for the dashboard."""
+        try:
+            idx = json.loads((self.mission_dir(project, mission) / "decisions" / "index.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return []
+        out = []
+        for e in idx.get("entries") or []:
+            if status is None or e.get("status") == status:
+                out.append({"decision_id": e.get("decision_id"), "origin": e.get("origin_flow"),
+                            "question": e.get("question") or e.get("input_key") or "",
+                            "options": e.get("options") or [], "status": e.get("status"),
+                            "final_answer": e.get("final_answer"), "created_at": e.get("created_at")})
+        return out
+
+    def review_report(self, project: Path, mission: str) -> Path:
+        return self.mission_dir(project, mission) / "mission-review-report.md"
+
+    def retrospective(self, project: Path, mission: str) -> Path | None:
+        """kitty-specs/<slug>/retrospective.yaml (canonical), or the legacy .kittify/missions/<id>/ record."""
+        canonical = self.mission_dir(project, mission) / "retrospective.yaml"
+        if canonical.exists():
+            return canonical
+        mid = self.meta(project, mission).get("mission_id")
+        legacy = project / ".kittify" / "missions" / mid / "retrospective.yaml" if mid else None
+        return legacy if legacy and legacy.exists() else None
+
+    def merge_dry_run(self, project: Path, mission: str) -> str:
+        proc = subprocess.run([self.binary, "merge", "--mission", mission, "--dry-run"], cwd=project,
+                              capture_output=True, text=True, timeout=self.timeout, stdin=subprocess.DEVNULL)
+        return re.sub(r"\x1b\[[0-9;]*m", "", (proc.stdout + ("\n" + proc.stderr if proc.stderr.strip() else ""))).strip()
+
     def start_implementation(self, project: Path, mission: str, wp: str, actor: str, policy: dict) -> dict:
         """planned -> claimed -> in_progress; creates the lane worktree. Returns workspace_path, prompt_path, ..."""
         return self.api(project, "start-implementation", mission=mission, wp=wp, actor=actor,

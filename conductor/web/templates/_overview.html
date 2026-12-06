@@ -1,5 +1,17 @@
 {% from "_runs.html" import runs_table %}
 <section>
+  <h2>New mission</h2>
+  <form data-api data-reset action="/api/missions/new" class="new-mission">
+    <select name="project">{% for p in projects %}<option>{{ p }}</option>{% endfor %}</select>
+    <textarea name="brief" rows="2" placeholder="What should be built? A sentence or a pasted plan. The specify agent will interview you on the mission page."></textarea>
+    <button>Start</button>
+  </form>
+  {% for d in drafts %}
+    <div class="draft">Specifying (draft {{ d.id }}, {{ d.created_at|ago }}): <a href="/m/{{ d.project }}/{{ d.key }}/phase/specify">{{ d.brief[:120] }}{{ '…' if d.brief|length > 120 }}</a></div>
+  {% endfor %}
+</section>
+
+<section>
   <div class="section-head">
     <h2>Missions</h2>
     <form data-api action="/api/refresh"><button class="ghost">Rescan</button></form>

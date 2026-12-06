@@ -22,6 +22,18 @@ class AgentCfg(BaseModel):
 class Routing(BaseModel):
     implement: str
     review: str
+    design: str | None = None      # specify, plan, tasks, analyze (default: the reviewer)
+    closeout: str | None = None    # accept, merge, mission review, retrospective (default: the reviewer)
+
+    def for_phase(self, phase: str) -> str:
+        from .pipeline import DESIGN
+        return (self.design if phase in DESIGN else self.closeout) or self.review
+
+
+class Gates(BaseModel):
+    """Where autopilot stops for the human, besides questions and Decision Moments (which always stop it)."""
+    pause_after: list[str] = Field(default_factory=lambda: ["specify", "plan", "tasks"])
+    pause_before: list[str] = Field(default_factory=lambda: ["merge"])
 
 
 class Limits(BaseModel):
@@ -40,6 +52,21 @@ class Permissions(BaseModel):
     # The conductor runs them detached and shows them on the dashboard; agents can't keep a process alive.
     service_commands: list[str] = Field(default_factory=lambda: [
         "npm run dev*", "npm run preview*", "npm run bench*", "npx vite*"])
+    # Mission phases run in the project root and write kitty-specs/ through spec-kitty's own commands.
+    design_allowed_tools: list[str] = Field(default_factory=lambda: [
+        "Read", "Edit", "Write", "Glob", "Grep", "TodoWrite", "Skill",
+        "Bash(spec-kitty *)", "Bash(git *)", "Bash(npm *)", "Bash(npx *)", "Bash(node *)",
+        "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)", "Bash(grep *)", "Bash(rg *)",
+    "Bash(find *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)", "Bash(diff *)", "Bash(jq *)", "Bash(echo *)",
+    "Bash(printf *)", "Bash(pwd)", "Bash(test *)", "Bash(true)", "Bash(sed *)", "Bash(awk *)", "Bash(mkdir *)",
+    "Bash(cd *)"])
+    closeout_allowed_tools: list[str] = Field(default_factory=lambda: [
+        "Read", "Edit", "Write", "Glob", "Grep", "TodoWrite", "Skill",
+        "Bash(spec-kitty *)", "Bash(git *)", "Bash(npm *)", "Bash(npx *)", "Bash(node *)",
+        "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)", "Bash(grep *)", "Bash(rg *)",
+    "Bash(find *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)", "Bash(diff *)", "Bash(jq *)", "Bash(echo *)",
+    "Bash(printf *)", "Bash(pwd)", "Bash(test *)", "Bash(true)", "Bash(sed *)", "Bash(awk *)", "Bash(mkdir *)",
+    "Bash(cd *)"])
 
 
 class Policy(BaseModel):
@@ -69,6 +96,7 @@ class Config(BaseModel):
     routing: Routing
     limits: Limits = Field(default_factory=Limits)
     permissions: Permissions = Field(default_factory=Permissions)
+    gates: Gates = Field(default_factory=Gates)
     policy: Policy = Field(default_factory=Policy)
     data_dir: Path = Path(".conductor")
     host: str = "127.0.0.1"
@@ -81,8 +109,16 @@ class Config(BaseModel):
             name = getattr(self.routing, role)
             if name not in self.agents:
                 raise ValueError(f"routing.{role} = {name!r} is not a configured agent")
+        for role in ("design", "closeout"):
+            name = getattr(self.routing, role)
+            if name is not None and name not in self.agents:
+                raise ValueError(f"routing.{role} = {name!r} is not a configured agent")
         if self.routing.implement == self.routing.review:
             raise ValueError("routing.implement and routing.review must be different agents")
+        from .pipeline import PHASES
+        for g in (*self.gates.pause_after, *self.gates.pause_before):
+            if g not in PHASES:
+                raise ValueError(f"gates: unknown phase {g!r} (phases: {', '.join(PHASES)})")
         for p in self.projects:
             if not (p.path / ".kittify").is_dir():
                 raise ValueError(f"{p.path} is not a spec-kitty project (no .kittify/)")
@@ -103,11 +139,13 @@ def load(path: Path) -> Config:
     return cfg
 
 
-def save_routing_and_limits(path: Path, routing: Routing, limits: Limits) -> Config:
-    """Rewrite only routing/limits in conductor.yaml, validating before writing."""
+def save_routing_and_limits(path: Path, routing: Routing, limits: Limits, gates: Gates | None = None) -> Config:
+    """Rewrite only routing/limits/gates in conductor.yaml, validating before writing."""
     raw = yaml.safe_load(path.read_text()) or {}
-    raw["routing"] = routing.model_dump()
+    raw["routing"] = routing.model_dump(exclude_none=True)
     raw["limits"] = limits.model_dump()
+    if gates is not None:
+        raw["gates"] = gates.model_dump()
     Config.model_validate(raw)  # raises on invalid combination; file untouched
     path.write_text(yaml.safe_dump(raw, sort_keys=False))
     return load(path)

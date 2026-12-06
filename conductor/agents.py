@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import AgentCfg, Permissions
+from .pipeline import CLOSEOUT, DESIGN, PHASE_ROLES
 
 SYSTEM_NOTE = (
     "You are running unattended under Kitty Conductor, which dispatches spec-kitty work packages to agents. "
@@ -29,6 +30,9 @@ SYSTEM_NOTE = (
     "<mission> --note \"<why>\"` instead of stopping silently. "
     "Mission docs under kitty-specs/ are read-only for you except through spec-kitty commands; reviewers "
     "write their feedback file (review-feedback-N.md) with the Write tool, not a shell redirect. "
+    "When a spec-kitty gate refuses a move and prints its own remediation commands (for example restoring "
+    "kitty-specs/ on a lane branch from the planning branch and committing), run exactly those commands and retry; "
+    "block only if the printed remediation fails or there is none. "
     "Prefer simple commands: each part of a compound command (;, &&, |) must be on the allowlist, and "
     "commands that write through $VARIABLES are refused. "
     "A refused command is not evidence: if you could not check something, say you could not check it, "
@@ -41,12 +45,39 @@ SYSTEM_NOTE = (
 
 SERVICE_BIN = str(Path(sys.executable).parent / "kitty-conductor") + " service"
 
+# Extra instructions for single phases.
+PHASE_EXTRA = {
+    "specify": ("When you create the mission (`spec-kitty agent mission create`), pass `--topology lanes`: the "
+                "conductor's WP loop runs on lane worktrees, and in the coord topology spec-kitty's lane guards "
+                "refuse each other's fixes. "),
+}
+
+PHASE_NOTE = (
+    "You are running unattended under Kitty Conductor, which drives a spec-kitty mission through its phases "
+    "(specify, plan, tasks, analyze, implement/review, accept, merge, mission review, retrospective). This "
+    "session runs ONE phase: {phase}. Follow the spec-kitty command or skill you were given exactly and treat its "
+    "output as authoritative. The human is not watching live and there is no question UI: whenever the command "
+    "tells you to ask the user (interview questions, confirmations, findings to address, verdicts only a person "
+    "can give), open a Decision Moment if the command says to, write the question with its options as your FINAL "
+    "message, and end your turn. The human answers on the dashboard and this session is resumed with the answer. "
+    "Never invent an answer, never skip a confirmation the command requires, and never start the next phase: the "
+    "conductor does that. When this phase's command has fully completed (artifacts written and committed as the "
+    "command says), end your final message with a line containing only: PHASE COMPLETE. Never write that line "
+    "while you are waiting for the human. Never push to a remote. "
+    "A refused command is not evidence: if you could not check something, say so. "
+    "Prefer simple commands: each part of a compound command (;, &&, |) must be on the allowlist, and commands "
+    "that write through $VARIABLES are refused. "
+    "Long-running processes die with your session: start dev servers with `{service} start -- <command>`."
+)
+
+
 CHAT_PROMPT = (
     "Message from the human, typed into the Kitty Conductor dashboard:\n\n{message}\n\n"
     "---\nDo what they ask and reply briefly; they read your final message on the dashboard and can answer it. "
     "Start servers and other long-running processes with `{service} start -- <command>` so they stay up while "
-    "the human uses them. If the human confirms the work is complete, finish the work package as usual "
-    "(mark-status, then move-task). If you need more from them, end your reply with your question."
+    "the human uses them. If they answer a question, continue your command from there (resolve the Decision "
+    "Moment if one is open). If they confirm the work is complete, finish as your instructions say (for a work "
+    "package: mark-status, then move-task). If you need more from them, end your reply with your question."
 )
 
 REVIEW_NOTE = (
@@ -94,7 +125,10 @@ class ClaudeAdapter:
         self.perms = perms
 
     def _common(self, role: str, sb: Sandbox | None) -> list[str]:
-        note = SYSTEM_NOTE.format(service=SERVICE_BIN) + (" " + REVIEW_NOTE if role == "review" else "")
+        if role in PHASE_ROLES:
+            note = PHASE_EXTRA.get(role, "") + PHASE_NOTE.format(phase=role, service=SERVICE_BIN)
+        else:
+            note = SYSTEM_NOTE.format(service=SERVICE_BIN) + (" " + REVIEW_NOTE if role == "review" else "")
         if sb:
             note += f" Scratch directory for this run (read/write; use this literal path, not /tmp): {sb.scratch}"
         # Reviewers run in default mode: any edit not explicitly allowed below is refused (no human to ask).
@@ -104,15 +138,25 @@ class ClaudeAdapter:
         if self.cfg.model:
             args += ["--model", self.cfg.model]
         args += self.cfg.extra_args
-        allow = list(self.perms.review_allowed_tools if role == "review" else self.perms.allowed_tools)
+        allow = list(self.perms.review_allowed_tools if role == "review"
+                     else self.perms.design_allowed_tools if role in DESIGN
+                     else self.perms.closeout_allowed_tools if role in CLOSEOUT
+                     else self.perms.allowed_tools)
         allow.append(f"Bash({SERVICE_BIN} *)")
         deny: list[str] = ["NotebookEdit"] if role == "review" else []
+        # Nothing the conductor starts ever publishes: no pushes, and only the merge phase merges.
+        deny += ["Bash(git push*)", "Bash(* --push*)"]
+        if role != "merge":
+            deny += ["Bash(spec-kitty merge*)", "Bash(spec-kitty agent mission merge*)",
+                     "Bash(spec-kitty orchestrator-api merge-mission*)"]
         if sb:  # "//" = absolute path in Claude Code permission rules
             for d in [*sb.read_only, sb.scratch]:
                 args += ["--add-dir", str(d)]
             if role == "review":
                 allow += [f"Write(/{d}/tasks/*/review-feedback-*.md)" for d in sb.read_only]
                 allow += [f"Write(/{sb.scratch}/**)", f"Edit(/{sb.scratch}/**)"]
+            elif role in PHASE_ROLES:
+                pass  # phases write kitty-specs/ through spec-kitty's own commands
             else:
                 for d in sb.read_only:
                     deny += [f"Edit(/{d}/**)", f"Write(/{d}/**)", f"NotebookEdit(/{d}/**)"]

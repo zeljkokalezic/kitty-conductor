@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import health, usage
+from . import pipeline as pl
 from .agents import CHAT_PROMPT, FINISH, NUDGE_PROMPT, SERVICE_BIN, ClaudeAdapter, Sandbox
 from .config import Config
 from .kitty import Kitty, KittyError
@@ -203,6 +204,8 @@ class Scheduler:
         self.kitty = kitty
         self.runner = runner
         self.services = Services(state, cfg.data_dir)
+        self.pipeline_view: dict[tuple[str, str], dict] = {}   # last pipeline decision per mission, for the UI
+        self._dry_runs: dict[tuple[str, str], tuple[float, str]] = {}
         self.snapshots: dict[tuple[str, str], Snapshot] = {}
         self.missions: dict[str, list[dict]] = {}
         self._missions_at = 0.0
@@ -210,6 +213,7 @@ class Scheduler:
         self.usage: dict[str, usage.Usage] = {}   # Claude plan limits per agent (newest of poll / run logs)
         self._polled: dict[str, usage.Usage] = {}  # by binary: the last `claude -p /usage` reading
         self._usage_lock = asyncio.Lock()
+        self._gates_logged: set[tuple[str, str, str]] = set()
         self.next_tick_at = 0.0
         self.usage_next_at = 0.0                   # when the next `/usage` poll is due (shown as a countdown)
         self._usage_wake = asyncio.Event()
@@ -228,9 +232,11 @@ class Scheduler:
     def adapter(self, agent: str) -> ClaudeAdapter:
         return ClaudeAdapter(self.cfg.agents[agent], self.cfg.permissions)
 
-    def sandbox(self, project: str, mission: str, run_id: int) -> Sandbox:
-        return Sandbox(read_only=[self.kitty.mission_dir(self.project_path(project), mission)],
-                       scratch=self.cfg.data_dir / "scratch" / str(run_id))
+    def sandbox(self, project: str, mission: str, run_id: int, role: str = "implement") -> Sandbox:
+        scratch = self.cfg.data_dir / "scratch" / str(run_id)
+        if role in pl.PHASE_ROLES:  # phases write kitty-specs/ (through spec-kitty) from the project root
+            return Sandbox(read_only=[], scratch=scratch)
+        return Sandbox(read_only=[self.kitty.mission_dir(self.project_path(project), mission)], scratch=scratch)
 
     def policy(self, agent: str) -> dict:
         return self.cfg.policy.for_agent(agent)
@@ -257,8 +263,8 @@ class Scheduler:
             return await asyncio.to_thread(fn, *args)
 
     # ---- reads ---------------------------------------------------------------
-    async def refresh_missions(self, force: bool = False) -> None:
-        if not force and time.time() - self._missions_at < 60:
+    async def refresh_missions(self, force: bool = False, max_age: float = 60) -> None:
+        if not force and time.time() - self._missions_at < max_age:
             return
         for p in self.cfg.projects:
             try:
@@ -385,8 +391,11 @@ class Scheduler:
                 await self._log_ended(r)
         await asyncio.to_thread(self.services.refresh)
         await self.refresh_health()
-        await self.refresh_missions()
+        drafts = [d for d in self.state.drafts() if not d["adopted_at"] or time.time() - d["adopted_at"] < 6 * 3600]
+        await self.refresh_missions(max_age=10 if drafts else 60)  # a new mission's slug appears mid-specify
         await self.deliver_messages()
+        for d in drafts:
+            await self.draft_step(d)
         keys = [(p, m["mission_slug"]) for p, ms in self.missions.items() for m in ms]
         await asyncio.gather(*(self.snapshot(p, m) for p, m in keys))
         for p, m in keys:
@@ -398,6 +407,14 @@ class Scheduler:
 
     async def _log_ended(self, r: Run) -> None:
         """Record where the run left the WP: the lane is the agent's real outcome."""
+        if r.role in pl.PHASE_ROLES:
+            cost = f", ${r.cost_usd:.2f}" if r.cost_usd else ""
+            what = "replied" if r.kind == "chat" else r.status
+            self.state.log(f"{pl.LABELS[r.role]} run {r.id} by {r.agent} {what}{cost}",
+                           level="info" if r.status == "succeeded" else "warn",
+                           project=r.project, mission=r.mission, wp=r.wp)
+            self.invalidate(r.project, r.mission)
+            return
         try:
             data = await asyncio.to_thread(self.kitty.mission_state, self.project_path(r.project), r.mission)
             lane = next((w["lane"] for w in data["work_packages"] if w["wp_id"] == r.wp), "?")
@@ -434,6 +451,96 @@ class Scheduler:
         self.invalidate(r.project, r.mission)
 
     async def autopilot_step(self, project: str, mission: str) -> None:
+        """One autopilot step for a mission: whatever phase it is in."""
+        view = await self.pipeline(project, mission)
+        act: pl.PhaseAction = view["action"]
+        if act.kind == "build":
+            await self.build_step(project, mission)
+        elif act.kind == "dispatch":
+            await self.dispatch_phase(project, mission, act.phase)
+        elif act.kind == "flag":
+            self.flag(project, mission, act.phase, act.reason)
+        elif act.kind == "gate":
+            key = (project, mission, act.reason)
+            if key not in self._gates_logged:
+                self._gates_logged.add(key)
+                self.state.log(f"waiting for you: {pl.gate_label(act.reason)}", level="warn",
+                               project=project, mission=mission, wp=act.phase)
+        elif act.kind == "complete":
+            self.state.set_autopilot(project, mission, False, "done")
+            self.state.log("mission done: every phase through the retrospective is complete; autopilot off",
+                           project=project, mission=mission)
+
+    async def mission_status(self, project: str, mission: str) -> pl.MissionStatus:
+        path = self.project_path(project)
+        mdir = self.kitty.mission_dir(path, mission)
+        if not mdir.is_dir():
+            return pl.MissionStatus()
+        snap = await self.snapshot(project, mission)
+        lanes = [] if snap.error else [w.lane for w in snap.wps]
+        meta = self.kitty.meta(path, mission)
+        return pl.MissionStatus(
+            spec=(mdir / "spec.md").exists(), plan=(mdir / "plan.md").exists(),
+            tasks=bool(lanes),  # finalize-tasks bootstraps WP status (design-status' own signal)
+            analysis=(mdir / "analysis-report.md").exists(),
+            wps_total=len(lanes), wps_approved=sum(1 for l in lanes if l in ("approved", "done")),
+            wps_done=sum(1 for l in lanes if l == "done"),
+            accepted=bool(meta.get("accepted_by")),
+            review_report=self.kitty.review_report(path, mission).exists(),
+            retrospective=self.kitty.retrospective(path, mission) is not None,
+            open_decisions=self.kitty.decisions(path, mission),
+            unconfirmed={ph for ph in pl.CONFIRMED
+                         if (r := self.state.current_run(project, mission, ph)) is not None
+                         and pl.COMPLETE_MARKER not in (r.summary or "")})
+
+    async def pipeline(self, project: str, mission: str) -> dict:
+        """Where the mission is and what it needs next (pure decision in pipeline.next_phase)."""
+        st = await self.mission_status(project, mission)
+        latest = {ph: self.state.current_run(project, mission, ph) for ph in pl.PHASE_ROLES}
+        # A WP run still finishing (e.g. a reviewer writing its summary after `move-task --to approved`) also
+        # counts as work in progress: never start accept underneath it.
+        wp_busy = next((r for r in self.state.runs(project=project, mission=mission, active=True)
+                        if r.role not in pl.PHASE_ROLES), None)
+        if wp_busy:
+            latest["build"] = wp_busy
+        flags = self.state.flags(project, mission)
+        pflags = {k: v for k, v in flags.items() if k in pl.PHASE_ROLES}
+        pflags.update({ph: {} for p, m, ph in self.dispatching if (p, m) == (project, mission) and ph in pl.PHASE_ROLES})
+        approvals = self.state.approvals(project, mission)
+        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags)
+        cur = pl.current_phase(st)
+        phases = []
+        for ph in pl.PHASES:
+            run = latest.get(ph)
+            done = pl.phase_done(ph, st)
+            state = ("done" if done else
+                     "active" if (run and run.active) or (ph == "build" and cur == "build") else
+                     "gate" if act.kind == "gate" and act.phase == ph else
+                     "waiting" if ph in pflags or (act.kind == "flag" and act.phase == ph) else
+                     "pending")
+            phases.append({"phase": ph, "label": pl.LABELS[ph], "state": state, "current": ph == cur,
+                           "run": run, "flag": pflags.get(ph)})
+        view = {"status": st, "action": act, "phases": phases, "current": cur, "approvals": approvals,
+                "gate": act.reason if act.kind == "gate" else None}
+        self.pipeline_view[(project, mission)] = view
+        return view
+
+    async def merge_dry_run(self, project: str, mission: str, max_age: float = 120) -> str:
+        key = (project, mission)
+        hit = self._dry_runs.get(key)
+        if not hit or time.time() - hit[0] > max_age:
+            text = await asyncio.to_thread(self.kitty.merge_dry_run, self.project_path(project), mission)
+            self._dry_runs[key] = hit = (time.time(), text)
+        return hit[1]
+
+    async def approve(self, project: str, mission: str, gate: str) -> None:
+        self.state.approve(project, mission, gate)
+        self.state.log(f"you approved: {pl.gate_label(gate)}", project=project, mission=mission,
+                       wp=gate.split(":", 1)[1])
+        await self.bump()
+
+    async def build_step(self, project: str, mission: str) -> None:
+        """The WP loop (implement → review → rework) while the mission is in its build phase."""
         snap = await self.snapshot(project, mission)
         if snap.error:
             return
@@ -446,7 +553,79 @@ class Scheduler:
         flags = self.state.flags(project, mission)
         flags = {**flags, **{wp: {} for p, m, wp in self.dispatching if (p, m) == (project, mission)}}
         for act in decide(snap, latest, nudges, flags, self.cfg, capacity, healthy, busy):
-            await self.execute(project, mission, act)
+            if act.kind != "complete":  # the pipeline moves on to accept instead of stopping
+                await self.execute(project, mission, act)
+
+    # ---- mission phases ------------------------------------------------------
+    async def dispatch_phase(self, project: str, mission: str, phase: str, brief: str = "") -> int | None:
+        """Run a phase's own spec-kitty command in a fresh agent session in the project root."""
+        key = (project, mission, phase)
+        if key in self.dispatching:
+            return None
+        active = self.state.runs(active=True)
+        if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
+            return None  # phases share the main checkout (and its git commits): one at a time per project
+        agent = self.cfg.routing.for_phase(phase)
+        h = self.health.get(agent)
+        if (h and not h.ok) or sum(1 for r in active if r.agent == agent) >= self.cfg.agents[agent].max_parallel:
+            return None
+        self.dispatching.add(key)
+        try:
+            prompt = pl.COMMAND[phase].format(mission=mission, brief=brief).strip()
+            self.state.clear_flag(project, mission, phase)
+            return self._start_run(project, mission, phase, phase, "primary", agent, self.project_path(project),
+                                   prompt, {"phase": phase})
+        finally:
+            self.dispatching.discard(key)
+
+    async def start_mission(self, project: str, brief: str) -> int:
+        """New mission from a brief: /spec-kitty.specify under a draft key until spec-kitty names it."""
+        await self.refresh_missions(force=True)
+        known = [m["mission_slug"] for m in self.missions.get(project, [])]
+        did = self.state.add_draft(project, brief, self.cfg.routing.for_phase("specify"), known)
+        self.state.log(f"new mission (draft {did}): {_one_line(brief, 160)}", project=project, mission=f"draft-{did}")
+        await self.draft_step(self.state.drafts(project=project)[0])
+        return did
+
+    async def draft_step(self, d: dict) -> None:
+        """A new mission is known only by its draft key until spec-kitty creates it. Adopt the new slug once the
+        specify run ends (agents sometimes recreate a mission mid-run), and re-adopt if the adopted one vanishes."""
+        project, key = d["project"], d["key"]
+        current = set(m["mission_slug"] for m in self.missions.get(project, []))
+        taken = {x["mission"] for x in self.state.drafts(project=project) if x["mission"] and x["id"] != d["id"]}
+
+        def created(slug: str) -> str:
+            return self.kitty.meta(self.project_path(project), slug).get("created_at") or ""
+
+        new = [slug for slug in current if slug not in d["known"] and slug not in taken]
+        if d["mission"]:  # adopted earlier: still there?
+            old = d["mission"]
+            if old in current or self.kitty.mission_dir(self.project_path(project), old).is_dir() or not new:
+                return
+            slug = max(new, key=created)
+            self.state.adopt_draft(d["id"], project, slug, rename_from=old)
+            for ph in pl.PHASE_ROLES:
+                self.state.clear_flag(project, slug, ph)
+            self.state.log(f"mission {old} was recreated as {slug}; following it", project=project, mission=slug)
+            await self.bump()
+            return
+        run = self.state.current_run(project, key, "specify")
+        if run is not None and run.active:
+            return
+        if new:
+            slug = max(new, key=created)
+            self.state.adopt_draft(d["id"], project, slug)
+            self.state.clear_flag(project, slug, "specify")
+            self.state.set_autopilot(project, slug, True, "running")
+            self.state.log(f"spec-kitty created mission {slug} for draft {d['id']}; autopilot on",
+                           project=project, mission=slug)
+            await self.bump()
+            return
+        if run is None:
+            await self.dispatch_phase(project, key, "specify", brief=d["brief"])
+        elif "specify" not in self.state.flags(project, key):
+            self.flag(project, key, "specify", pl.CHAT_WAITING if run.kind == "chat" else
+                      f"{run.agent} stopped before creating the mission: read its last message and reply")
 
     async def execute(self, project: str, mission: str, act: Action) -> None:
         if act.kind == "complete":
@@ -504,9 +683,11 @@ class Scheduler:
         h = self.health.get(parent.agent)
         if h and not h.ok:
             return  # stays pending until the agent is ready again
-        self.invalidate(project, mission)
-        snap = await self.snapshot(project, mission)
-        lane = next((w.lane for w in snap.wps if w.wp_id == wp), None)
+        lane = None
+        if parent.role in ("implement", "review"):
+            self.invalidate(project, mission)
+            snap = await self.snapshot(project, mission)
+            lane = next((w.lane for w in snap.wps if w.wp_id == wp), None)
         if lane == "blocked" and parent.role == "implement":
             # spec-kitty allows blocked -> in_progress only; the agent hands on from there when you're done.
             try:
@@ -523,13 +704,14 @@ class Scheduler:
                                     meta={**parent.info, "message": text})
         ok = self._launch(run_id, self.adapter(parent.agent).resume(
             parent.role, CHAT_PROMPT.format(message=text, service=SERVICE_BIN), Path(parent.workspace),
-            parent.session_id, self.sandbox(project, mission, run_id)))
+            parent.session_id, self.sandbox(project, mission, run_id, parent.role)))
         for m in msgs:
             self.state.update_message(m["id"], status="sent" if ok else "failed", run_id=run_id, sent_at=time.time())
         self.state.log(f"you → {parent.agent} (run {run_id}): {_one_line(text, 160)}",
                        project=project, mission=mission, wp=wp)
-        await self.history(project, mission, wp, "owner", f"Owner to {parent.agent} via the Kitty Conductor "
-                                                          f"dashboard (run {run_id}): {_one_line(text, 600)}")
+        if parent.role in ("implement", "review"):  # the Activity Log belongs to WPs
+            await self.history(project, mission, wp, "owner", f"Owner to {parent.agent} via the Kitty Conductor "
+                                                              f"dashboard (run {run_id}): {_one_line(text, 600)}")
         await self.bump()
 
     # ---- activity log --------------------------------------------------------
@@ -619,7 +801,7 @@ class Scheduler:
                                     parent_id=parent_id, agent=agent, session_id=sid, workspace=str(workspace),
                                     prompt_file=meta.get("prompt_path"), meta=meta)
         ok = self._launch(run_id, self.adapter(agent).start(role, prompt, workspace, sid,
-                                                            self.sandbox(project, mission, run_id)))
+                                                            self.sandbox(project, mission, run_id, role)))
         self.state.log(f"{kind} → {agent} (run #{run_id})" if ok else f"{kind} → {agent}: failed to start",
                        level="info" if ok else "error", project=project, mission=mission, wp=wp)
         return run_id
@@ -705,12 +887,16 @@ class Scheduler:
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind="nudge",
                                     parent_id=parent.id, agent=parent.agent, session_id=parent.session_id,
                                     workspace=parent.workspace, prompt_file=parent.prompt_file, meta=parent.info)
-        snap = self.snapshots.get((project, mission))
-        lane = next((w.lane for w in snap.wps if w.wp_id == wp), "?") if snap else "?"
-        prompt = NUDGE_PROMPT.format(wp=wp, lane=lane, problem=problem, finish=FINISH[parent.role])
+        if parent.role in pl.PHASE_ROLES:
+            prompt = (f"Kitty Conductor: {problem or 'please continue.'}\nContinue the {parent.role} phase from where you "
+                      f"stopped. If you need the human, put your question in your final message and end your turn.")
+        else:
+            snap = self.snapshots.get((project, mission))
+            lane = next((w.lane for w in snap.wps if w.wp_id == wp), "?") if snap else "?"
+            prompt = NUDGE_PROMPT.format(wp=wp, lane=lane, problem=problem, finish=FINISH[parent.role])
         self._launch(run_id, self.adapter(parent.agent).resume(parent.role, prompt, Path(parent.workspace),
                                                                parent.session_id,
-                                                               self.sandbox(project, mission, run_id)))
+                                                               self.sandbox(project, mission, run_id, parent.role)))
         self.state.log(f"nudged {parent.agent} (run #{run_id}): {problem[:120]}",
                        project=project, mission=mission, wp=wp)
         return run_id

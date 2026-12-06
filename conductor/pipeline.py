@@ -1,0 +1,148 @@
+"""A mission end to end: specify → plan → tasks → analyze → build → accept → merge → mission review → retrospective.
+
+Each phase is done when spec-kitty's own artifact for it exists (the same signals as
+`orchestrator-api design-status` for the design phases), so the conductor never keeps its own idea of
+where a mission is. Each phase runs spec-kitty's own command in a fresh agent session; `build` is the
+WP loop (`scheduler.decide`). `next_phase()` is pure, like `decide()`, and is unit-tested directly.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+PHASES = ("specify", "plan", "tasks", "analyze", "build", "accept", "merge", "mission-review", "retrospective")
+DESIGN = ("specify", "plan", "tasks", "analyze")
+CLOSEOUT = ("accept", "merge", "mission-review", "retrospective")
+PHASE_ROLES = DESIGN + CLOSEOUT
+
+LABELS = {"specify": "Specify", "plan": "Plan", "tasks": "Tasks", "analyze": "Analyze", "build": "Build",
+          "accept": "Accept", "merge": "Merge", "mission-review": "Review", "retrospective": "Retro"}
+
+# What each phase leaves behind (shown on the phase page, used in nudges).
+ARTIFACT = {"specify": "spec.md", "plan": "plan.md", "tasks": "tasks.md", "analyze": "analysis-report.md",
+            "accept": "meta.json (accepted_by)", "merge": "all WPs done", "mission-review": "mission-review-report.md",
+            "retrospective": "retrospective.yaml"}
+
+# The prompt each phase starts with. Slash commands must be the very first thing in the prompt.
+COMMAND = {
+    "specify": "/spec-kitty.specify {brief}",
+    "plan": "/spec-kitty.plan --mission {mission}",
+    "tasks": "/spec-kitty.tasks --mission {mission}",
+    "analyze": "/spec-kitty.analyze --mission {mission}",
+    "accept": "/spec-kitty.accept --mission {mission}",
+    "merge": "/spec-kitty.merge --mission {mission}",
+    "mission-review": ("Use the spec-kitty-mission-review skill to review the merged mission {mission} "
+                       "(it runs `spec-kitty review --mission {mission}` and writes mission-review-report.md). "
+                       "Record follow-ups; do not change code."),
+    "retrospective": ("Use the spk-gate-retrospective skill for mission {mission}: author the retrospective with "
+                      "`spec-kitty retrospect create --mission {mission}` if it doesn't exist yet (verify it if it "
+                      "does), then summarize process issues, recurring blockers and follow-up work, keeping product "
+                      "bugs and process improvements separate."),
+}
+
+
+@dataclass
+class MissionStatus:
+    spec: bool = False
+    plan: bool = False
+    tasks: bool = False            # finalize-tasks has bootstrapped WP status
+    analysis: bool = False
+    wps_total: int = 0
+    wps_approved: int = 0          # approved or done
+    wps_done: int = 0
+    accepted: bool = False
+    review_report: bool = False
+    retrospective: bool = False
+    open_decisions: list[dict] = field(default_factory=list)
+    # Phases whose artifact exists but whose conductor run didn't confirm completion (`PHASE COMPLETE`).
+    # spec.md and plan.md appear early (scaffolds, drafts mid-interview), so the file alone isn't proof.
+    unconfirmed: set[str] = field(default_factory=set)
+
+
+def phase_done(phase: str, st: MissionStatus) -> bool:
+    merged = st.wps_total > 0 and st.wps_done == st.wps_total
+    return {
+        "specify": st.spec,
+        "plan": st.plan,
+        "tasks": st.tasks,
+        "analyze": st.analysis,
+        "build": st.wps_total > 0 and st.wps_approved == st.wps_total,
+        "accept": st.accepted or merged,
+        "merge": merged,
+        "mission-review": st.review_report,
+        "retrospective": st.retrospective,
+    }[phase]
+
+
+def current_phase(st: MissionStatus) -> str | None:
+    """The first phase that isn't done; None when the mission is complete."""
+    return next((p for p in PHASES if not phase_done(p, st)), None)
+
+
+def gate_for(phase: str, st: MissionStatus, gates, approvals: set[str]) -> str | None:
+    """The approval the human owes before `phase` may start, if any: 'after:<prev>' or 'before:<phase>'.
+    An after-gate only applies to the phase right after it, so missions already past it are not stopped."""
+    i = PHASES.index(phase)
+    prev = PHASES[i - 1] if i else None
+    if prev and prev in gates.pause_after and f"after:{prev}" not in approvals:
+        return f"after:{prev}"
+    if phase in gates.pause_before and f"before:{phase}" not in approvals:
+        return f"before:{phase}"
+    return None
+
+
+def gate_label(gate: str) -> str:
+    when, phase = gate.split(":", 1)
+    return {"after:specify": "Approve the spec", "after:plan": "Approve the plan", "after:tasks": "Approve the tasks",
+            "before:merge": "Approve the merge"}.get(gate, f"Approve {'after' if when == 'after' else 'before'} "
+                                                           f"{LABELS.get(phase, phase)}")
+
+
+@dataclass
+class PhaseAction:
+    kind: str                      # wait | build | dispatch | gate | flag | complete
+    phase: str | None = None
+    reason: str = ""
+    run_id: int | None = None
+
+
+CHAT_WAITING = "the agent replied and is waiting for you (see its last message)"
+COMPLETE_MARKER = "PHASE COMPLETE"
+CONFIRMED = ("specify", "plan")    # phases whose artifact appears before the phase is really finished
+
+
+def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flags: dict) -> PhaseAction:
+    """What the mission needs next. `latest`/`nudges`/`flags` are keyed by phase name."""
+    working = next((ph for ph, r in latest.items() if r is not None and r.active), None)
+    if working:  # never gate, dispatch or finish while any agent is still working on this mission
+        return PhaseAction("wait", working, "agent working")
+    phase = current_phase(st)
+    if phase is None:
+        return PhaseAction("complete", reason="every phase is done")
+    run = latest.get(phase)
+    if phase in flags:
+        return PhaseAction("wait", phase, flags[phase].get("reason") or "needs you")
+    if st.open_decisions:
+        origin = st.open_decisions[0].get("origin") or phase
+        return PhaseAction("flag", origin if origin in PHASE_ROLES else phase,
+                           f"{len(st.open_decisions)} open decision(s) need your answer")
+    if phase == "build":
+        return PhaseAction("build", phase)
+    i = PHASES.index(phase)
+    prev = PHASES[i - 1] if i else None
+    if prev in st.unconfirmed and prev not in gates.pause_after and prev not in flags:
+        return PhaseAction("flag", prev, f"the agent didn't confirm {prev} is complete: read its last message")
+    gate = gate_for(phase, st, gates, approvals)
+    if gate:
+        return PhaseAction("gate", phase, gate)
+    if run is not None:
+        # Our run for this phase ended and the phase isn't done. Phase commands are conversations (the
+        # specify interview, analyze findings, accept verdicts): the agent stops to ask, so the human
+        # answers on the phase page, or presses Retry. Never auto-nudge a question away.
+        if run.status == "killed":
+            return PhaseAction("flag", phase, f"run {run.id} was stopped")
+        if run.kind == "chat":
+            return PhaseAction("flag", phase, CHAT_WAITING)
+        return PhaseAction("flag", phase, f"{run.agent} stopped before {ARTIFACT[phase]} was written: read its last "
+                                          "message and reply, or Retry")
+    return PhaseAction("dispatch", phase)

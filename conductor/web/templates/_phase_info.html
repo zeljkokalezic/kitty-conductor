@@ -1,0 +1,75 @@
+<div class="phase-head">
+  <span class="pill-state {{ ph.state }}">{{ ph.state }}</span>
+  <span class="muted small">done when: {{ artifact_name }}</span>
+</div>
+<div class="muted small mono">{{ command }}</div>
+
+{% if gate %}
+  <div class="banner gate"><b>{{ gate_label }}.</b>
+    {% if gate.startswith('after:') %}Happy with it? Approve to start the next phase. Otherwise ask the agent for changes on the left.
+      {% if phase in view.status.unconfirmed %}<b>The agent didn't confirm this phase is complete:</b> if its last message asks you something, answer that first.{% endif %}{% else %}Check the preview below, then approve.{% endif %}
+    <form data-api action="/api/approve" class="inline" data-confirm="{{ gate_label }}?">
+      <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+      <input type="hidden" name="gate" value="{{ gate }}"><button>Approve</button>
+    </form>
+  </div>
+{% endif %}
+
+{% if ph.state in ('pending', 'waiting') and not ph.run and view.current == phase %}
+  <form data-api action="/api/phase/run" class="inline">
+    <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+    <input type="hidden" name="phase" value="{{ phase }}"><button class="ghost">Start {{ label }} now</button>
+  </form>
+{% endif %}
+
+{% if open_decisions %}
+<h2>Questions for you</h2>
+{% for d in open_decisions %}
+  {% set to = d.origin if d.origin in ('specify','plan','tasks','analyze','accept','merge','mission-review','retrospective') else phase %}
+  <div class="decision">
+    <div class="q">{{ d.question }}</div>
+    <div class="muted small mono">Decision {{ d.decision_id }} · from {{ d.origin }}</div>
+    <div class="opts">
+      {% for o in d.options if o != 'Other' %}
+      <form data-api action="/api/message" class="inline">
+        <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+        <input type="hidden" name="wp" value="{{ to }}">
+        <input type="hidden" name="text" value="Answer to Decision Moment {{ d.decision_id }} (“{{ d.question }}”): {{ o }}">
+        <button class="ghost">{{ o }}</button>
+      </form>
+      {% endfor %}
+    </div>
+    <form data-api data-reset action="/api/message" class="composer">
+      <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+      <input type="hidden" name="wp" value="{{ to }}">
+      <input type="hidden" name="context" value="Answer to Decision Moment {{ d.decision_id }} (“{{ d.question }}”): ">
+      <textarea name="text" rows="1" placeholder="Or answer in your own words (include anything the agent should know)"></textarea>
+      <button>Answer</button>
+    </form>
+  </div>
+{% endfor %}
+{% endif %}
+
+{% if dry_run %}
+<h2>Merge preview <span class="muted small">(spec-kitty merge --dry-run)</span></h2>
+<pre class="svc-log">{{ dry_run }}</pre>
+{% endif %}
+
+{% if phase == 'accept' and meta.get('accepted_by') %}
+<p>Accepted by <b>{{ meta.accepted_by }}</b> {{ meta.get('accepted_at', '') }} ({{ meta.get('acceptance_mode', '') }})</p>
+{% endif %}
+
+{% if artifact %}
+<h2>{{ artifact_name }}</h2>
+<div class="muted small mono">{{ artifact.path }}</div>
+{% if artifact.front %}<details data-key="front-{{ phase }}"><summary class="muted small">metadata (front matter)</summary><pre class="svc-log">{{ artifact.front }}</pre></details>{% endif %}
+{% if artifact.md %}<article class="md">{{ artifact.text|md }}</article>{% else %}<pre class="svc-log">{{ artifact.text }}</pre>{% endif %}
+{% elif phase != 'merge' and phase != 'accept' %}
+<p class="muted">{{ artifact_name }} doesn't exist yet.</p>
+{% endif %}
+
+{% if answered %}
+<details data-key="answered-{{ phase }}"><summary class="muted">{{ answered|length }} answered decision(s)</summary>
+  {% for d in answered %}<div class="small"><b>{{ d.question }}</b> → {{ d.final_answer or d.status }}</div>{% endfor %}
+</details>
+{% endif %}

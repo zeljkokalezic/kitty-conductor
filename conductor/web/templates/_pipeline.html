@@ -1,0 +1,35 @@
+<nav class="pipeline">
+  {% for ph in view.phases %}
+    {% set href = '/m/' ~ project ~ '/' ~ mission ~ ('#board' if ph.phase == 'build' else '/phase/' ~ ph.phase) %}
+    <a class="ph {{ ph.state }} {{ 'cur' if ph.current }}" href="{{ href }}" title="{{ ph.label }}: {{ ph.state }}">
+      <span class="dot"></span>{{ ph.label }}
+      {% if ph.state == 'gate' %}<span class="badge warn">approve</span>
+      {% elif ph.state == 'waiting' %}<span class="badge warn">needs you</span>{% endif %}
+    </a>
+    {% if not loop.last %}<span class="arrow">›</span>{% endif %}
+  {% endfor %}
+</nav>
+{% set act = view.action %}
+{% if view.gate %}
+  {% set gphase = view.gate.split(':')[1] %}
+  {% set review_phase = gphase if view.gate.startswith('before:') else gphase %}
+  <div class="banner gate">
+    <b>{{ gate_label }}.</b>
+    {% if view.gate.startswith('after:') %}Read the {{ gphase }} result, ask its agent for changes if needed, then approve to start the next phase.
+      {% if gphase in view.status.unconfirmed %}<b>The agent didn't confirm {{ gphase }} is complete:</b> if its last message asks you something, answer that first.{% endif %}
+    {% else %}Check the {{ gphase }} preview, then approve.{% endif %}
+    <a href="/m/{{ project }}/{{ mission }}/phase/{{ review_phase }}">Open {{ gphase }} →</a>
+    <form data-api action="/api/approve" class="inline" data-confirm="{{ gate_label }}?">
+      <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+      <input type="hidden" name="gate" value="{{ view.gate }}"><button>Approve</button>
+    </form>
+  </div>
+{% elif act.kind in ('flag', 'wait') and act.phase and act.phase != 'build' and act.reason != 'agent working' %}
+  <div class="banner warn"><b>{{ act.phase }}:</b> {{ act.reason }}
+    <a href="/m/{{ project }}/{{ mission }}/phase/{{ act.phase }}#chat">Reply →</a></div>
+{% elif act.kind == 'complete' %}
+  <div class="banner good"><b>Mission done.</b> Every phase through the retrospective is complete.</div>
+{% endif %}
+{% if not autopilot and act.kind not in ('complete',) %}
+  <div class="muted small">Autopilot is off: nothing starts by itself. Turn it on to drive the mission from {{ view.current or 'here' }} onward.</div>
+{% endif %}

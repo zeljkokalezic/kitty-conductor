@@ -14,14 +14,8 @@
 </div>
 
 {% if snap.error %}<div class="banner bad">{{ snap.error }}</div>{% endif %}
-{% if ap_state == 'ready_for_accept' or snap.complete %}
-<div class="banner good">
-  <b>All work packages are approved.</b> Autopilot stops here; landing the mission is your call:
-  <pre>cd {{ project_path }}
-spec-kitty accept --mission {{ mission }}
-spec-kitty merge --mission {{ mission }} --dry-run
-spec-kitty merge --mission {{ mission }}</pre>
-</div>
+{% if snap.complete and snap.wps|selectattr('lane', 'equalto', 'approved')|list %}
+<div class="banner good"><b>All work packages are approved.</b> The pipeline above takes it from here: accept, then the merge gate waits for you.</div>
 {% endif %}
 
 <div class="board">

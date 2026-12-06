@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ label }} · {{ mission }} · Kitty Conductor{% endblock %}
+{% block main %}
+<div class="wp-crumbs muted">
+  {% if draft %}<a href="/">← overview</a> · new mission (being specified){% else %}<a href="/m/{{ project }}/{{ mission }}">← {{ mission }}</a>{% endif %}
+</div>
+{% if not draft %}<div data-src="/p/pipeline/{{ project }}/{{ mission }}"></div>{% endif %}
+<div class="wp-head"><h1>{{ label }} <span class="muted mono small">{{ mission }}</span></h1></div>
+
+<div class="wp-split">
+  <section class="wp-pane wp-left">
+    <div class="pane-top">
+      <div class="pane-head">
+        <h2>Agent</h2>
+        <label class="follow muted"><input type="checkbox" id="follow" {{ 'checked' if follow }}> follow newest run</label>
+      </div>
+      <div id="wp-runs" data-src="/p/wp/{{ project }}/{{ mission }}/{{ phase }}/runs?selected={{ selected or '' }}"></div>
+    </div>
+    {% if selected %}
+      <div id="transcript" data-run="{{ selected }}"></div>
+    {% else %}
+      <p class="muted empty">No agent has run this phase yet.</p>
+      <div id="transcript"></div>
+    {% endif %}
+    <div class="chat" id="chat">
+      <div data-src="/p/wp/{{ project }}/{{ mission }}/{{ phase }}/chat"></div>
+      <form data-api data-reset action="/api/message" class="composer">
+        <input type="hidden" name="project" value="{{ project }}">
+        <input type="hidden" name="mission" value="{{ mission }}">
+        <input type="hidden" name="wp" value="{{ phase }}">
+        <textarea name="text" rows="2" placeholder="Answer the agent, or ask for changes (“make the spec cover offline mode too”)"></textarea>
+        <button>Send</button>
+      </form>
+      <div class="muted small">Resumes this phase's agent session with your message (⌘/Ctrl+Enter sends).</div>
+    </div>
+  </section>
+  <section class="wp-pane wp-right">
+    <div data-src="/p/phase/{{ project }}/{{ mission }}/{{ phase }}/info"></div>
+  </section>
+</div>
+{% endblock %}

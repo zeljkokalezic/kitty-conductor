@@ -21,6 +21,7 @@ from ..kitty import Kitty, KittyError
 from ..runner import Runner
 from ..scheduler import Scheduler
 from .. import services as services_mod
+from .. import pipeline as pl
 from ..state import State
 
 HERE = Path(__file__).parent
@@ -183,12 +184,105 @@ def create_app(cfg_path: Path) -> FastAPI:
                 "services": svcs, "agent_busy": bool(cur and cur.active), "has_session": bool(cur),
                 "flag": state.flags(project, mission).get(wp)}
 
+    async def subject_or_404(project: str, mission: str, key: str):
+        """A WP, or a mission phase (whose runs and chat are keyed by the phase name)."""
+        if key in pl.PHASE_ROLES:
+            _check(project)
+            return None
+        return await wp_or_404(project, mission, key)
+
     @app.get("/p/wp/{project}/{mission}/{wp}/chat", response_class=HTMLResponse)
     async def p_wp_chat(request: Request, project: str, mission: str, wp: str):
-        """Talk to the WP's agent, and the services it started."""
-        await wp_or_404(project, mission, wp)
+        """Talk to the WP's (or phase's) agent, and the services it started."""
+        await subject_or_404(project, mission, wp)
         return tpl.TemplateResponse(request, "_wp_chat.html", ctx(
             request, project=project, mission=mission, wp=wp, **chat_ctx(project, mission, wp)))
+
+    # ---- mission pipeline ------------------------------------------------------
+    @app.get("/p/pipeline/{project}/{mission}", response_class=HTMLResponse)
+    async def p_pipeline(request: Request, project: str, mission: str):
+        _check(project)
+        view = await sched.pipeline(project, mission)
+        enabled, ap_state = state.autopilot(project, mission)
+        return tpl.TemplateResponse(request, "_pipeline.html", ctx(
+            request, project=project, mission=mission, view=view, autopilot=enabled, ap_state=ap_state,
+            gate_label=pl.gate_label(view["gate"]) if view["gate"] else None))
+
+    @app.get("/m/{project}/{mission}/phase/{phase}", response_class=HTMLResponse)
+    async def phase_page(request: Request, project: str, mission: str, phase: str, run: int | None = None):
+        _check(project)
+        if phase not in pl.PHASE_ROLES:
+            raise HTTPException(404, f"unknown phase {phase}")
+        runs = state.runs(project=project, mission=mission, wp=phase, limit=1)
+        selected = run or (runs[0].id if runs else None)
+        return tpl.TemplateResponse(request, "phase.html", ctx(
+            request, project=project, mission=mission, wp=phase, phase=phase, label=pl.LABELS[phase],
+            selected=selected, follow=run is None, draft=mission.startswith("draft-")))
+
+    def _artifact(project: str, mission: str, phase: str) -> dict | None:
+        path = sched.project_path(project)
+        mdir = sched.kitty.mission_dir(path, mission)
+        files = {"specify": mdir / "spec.md", "plan": mdir / "plan.md", "tasks": mdir / "tasks.md",
+                 "analyze": mdir / "analysis-report.md", "mission-review": sched.kitty.review_report(path, mission),
+                 "retrospective": sched.kitty.retrospective(path, mission)}
+        f = files.get(phase)
+        if f is None or not f.exists():
+            return None
+        text = f.read_text(errors="replace")
+        front = ""
+        if f.suffix == ".md" and text.startswith("---\n") and "\n---" in text[4:]:  # YAML front matter
+            end = text.index("\n---", 4)
+            front, text = text[4:end].strip(), text[end + 4:].lstrip("-").lstrip("\n")
+        return {"path": str(f), "text": text[:200_000], "md": f.suffix == ".md", "front": front[:20_000]}
+
+    @app.get("/p/phase/{project}/{mission}/{phase}/info", response_class=HTMLResponse)
+    async def p_phase_info(request: Request, project: str, mission: str, phase: str):
+        _check(project)
+        if phase not in pl.PHASE_ROLES:
+            raise HTTPException(404)
+        view = await sched.pipeline(project, mission)
+        ph = next(x for x in view["phases"] if x["phase"] == phase)
+        decisions = sched.kitty.decisions(sched.project_path(project), mission, None)
+        open_d = [d for d in decisions if d["status"] == "open"]
+        answered = [d for d in decisions if d["status"] != "open" and d["origin"] == phase]
+        gate = view["gate"]
+        gate_here = gate and (gate.split(":", 1)[1] == phase)  # after:<this> or before:<this>
+        dry_run = await sched.merge_dry_run(project, mission) if phase == "merge" and not ph["state"] == "done" else None
+        meta = sched.kitty.meta(sched.project_path(project), mission) if phase == "accept" else {}
+        return tpl.TemplateResponse(request, "_phase_info.html", ctx(
+            request, project=project, mission=mission, phase=phase, label=pl.LABELS[phase], ph=ph, view=view,
+            artifact=_artifact(project, mission, phase), artifact_name=pl.ARTIFACT[phase], open_decisions=open_d,
+            answered=answered, gate=gate if gate_here else None, gate_label=pl.gate_label(gate) if gate_here else None,
+            dry_run=dry_run, meta=meta, command=pl.COMMAND[phase].format(mission=mission, brief="<brief>")))
+
+    @app.post("/api/approve")
+    async def api_approve(project: str = Form(...), mission: str = Form(...), gate: str = Form(...)):
+        _check(project)
+        when, _, phase = gate.partition(":")
+        if when not in ("after", "before") or phase not in pl.PHASES:
+            return fail(f"unknown gate {gate}")
+        await sched.approve(project, mission, gate)
+        return ok()
+
+    @app.post("/api/missions/new")
+    async def api_new_mission(project: str = Form(...), brief: str = Form(...)):
+        _check(project)
+        brief = brief.strip()
+        if len(brief) < 10:
+            return fail("describe the mission in a sentence or more")
+        did = await sched.start_mission(project, brief[:20000])
+        return ok(draft=did, url=f"/m/{project}/draft-{did}/phase/specify")
+
+    @app.post("/api/phase/run")
+    async def api_phase_run(project: str = Form(...), mission: str = Form(...), phase: str = Form(...)):
+        """Start a phase by hand (autopilot off, or after a stop)."""
+        _check(project)
+        if phase not in pl.PHASE_ROLES:
+            return fail(f"unknown phase {phase}")
+        rid = await sched.dispatch_phase(project, mission, phase)
+        if rid is None:
+            return fail("not started: another phase is running in this project, or the agent isn't ready")
+        return ok(run=rid)
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
     async def run_page(request: Request, run_id: int):
@@ -239,6 +333,7 @@ def create_app(cfg_path: Path) -> FastAPI:
         usage = {a: sum(1 for r in active if r.agent == a) for a in sched.cfg.agents}
         return tpl.TemplateResponse(request, "_overview.html", ctx(
             request, rows=rows, active=active, usage=usage, events=state.events(40),
+            drafts=state.drafts(pending=True), projects=[p.name for p in sched.cfg.projects],
             recent=state.runs(active=False, limit=15)))
 
     @app.get("/p/board/{project}/{mission}", response_class=HTMLResponse)
@@ -393,9 +488,11 @@ def create_app(cfg_path: Path) -> FastAPI:
 
     @app.post("/api/message")
     async def api_message(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
-                          text: str = Form(...)):
+                          text: str = Form(...), context: str = Form("")):
         _check(project)
         text = text.strip()
+        if text and context:
+            text = context + text
         if not text:
             return fail("empty message")
         if not state.runs(project=project, mission=mission, wp=wp, limit=1):

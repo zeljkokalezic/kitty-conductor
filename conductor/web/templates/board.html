@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ mission }} · Kitty Conductor{% endblock %}
 {% block main %}
-<div data-src="/p/board/{{ project }}/{{ mission }}">Loading…</div>
+<div data-src="/p/pipeline/{{ project }}/{{ mission }}"></div>
+<div id="board" data-src="/p/board/{{ project }}/{{ mission }}">Loading…</div>
 {% endblock %}

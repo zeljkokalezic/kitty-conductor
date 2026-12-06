@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS services (       -- long-running processes (dev serve
   status TEXT NOT NULL DEFAULT 'running',   -- running | stopped | exited
   started_at REAL NOT NULL, ended_at REAL
 );
+CREATE TABLE IF NOT EXISTS drafts (         -- a mission being specified, before spec-kitty gives it a slug
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL, brief TEXT NOT NULL, agent TEXT NOT NULL,
+  known TEXT NOT NULL,                      -- JSON list of mission slugs that existed before
+  mission TEXT,                             -- the real slug once adopted
+  created_at REAL NOT NULL, adopted_at REAL
+);
+CREATE TABLE IF NOT EXISTS approvals (      -- gates the human approved on the dashboard
+  project TEXT NOT NULL, mission TEXT NOT NULL, gate TEXT NOT NULL,   -- after:specify | before:merge ...
+  approved_at REAL NOT NULL, note TEXT,
+  PRIMARY KEY (project, mission, gate)
+);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at REAL NOT NULL, level TEXT NOT NULL,
@@ -221,6 +233,44 @@ class State:
         self._x("INSERT OR REPLACE INTO wp_allowance VALUES (?,?,?,?)", (project, mission, wp, count))
 
     # ---- activity feed -----------------------------------------------------
+    # ---- drafts and gates -----------------------------------------------------
+    def add_draft(self, project: str, brief: str, agent: str, known: list[str]) -> int:
+        return self._x("INSERT INTO drafts (project, brief, agent, known, created_at) VALUES (?,?,?,?,?)",
+                       (project, brief, agent, json.dumps(known), time.time()))
+
+    def drafts(self, *, pending: bool | None = None, project: str | None = None) -> list[dict]:
+        where, args = [], []
+        if pending is not None:
+            where.append("mission IS NULL" if pending else "mission IS NOT NULL")
+        if project is not None:
+            where.append("project = ?")
+            args.append(project)
+        sql = "SELECT * FROM drafts" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC"
+        out = []
+        for r in self._q(sql, tuple(args)):
+            d = dict(r)
+            d["known"] = json.loads(d["known"])
+            d["key"] = f"draft-{d['id']}"
+            out.append(d)
+        return out
+
+    def adopt_draft(self, draft_id: int, project: str, slug: str, rename_from: str | None = None) -> None:
+        self.rename_mission(project, rename_from or f"draft-{draft_id}", slug)
+        self._x("UPDATE drafts SET mission = ?, adopted_at = ? WHERE id = ?", (slug, time.time(), draft_id))
+
+    def rename_mission(self, project: str, old: str, new: str) -> None:
+        """Everything the conductor recorded under a draft key moves to the mission's real slug."""
+        for table in ("runs", "messages", "services", "wp_flags", "events", "approvals", "autopilot"):
+            self._x(f"UPDATE OR REPLACE {table} SET mission = ? WHERE project = ? AND mission = ?", (new, project, old))
+
+    def approvals(self, project: str, mission: str) -> set[str]:
+        return {r["gate"] for r in self._q("SELECT gate FROM approvals WHERE project = ? AND mission = ?",
+                                           (project, mission))}
+
+    def approve(self, project: str, mission: str, gate: str, note: str | None = None) -> None:
+        self._x("INSERT OR REPLACE INTO approvals (project, mission, gate, approved_at, note) VALUES (?,?,?,?,?)",
+                (project, mission, gate, time.time(), note))
+
     # ---- messages to agents -------------------------------------------------
     def add_message(self, project: str, mission: str, wp: str, text: str) -> int:
         return self._x("INSERT INTO messages (project, mission, wp, text, created_at) VALUES (?,?,?,?,?)",

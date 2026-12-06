@@ -56,6 +56,12 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
 
 ## Upstream
 
+- **coord topology: the lane guards contradict each other (3.2.7).** A lane cut from the coordination branch
+  carries `kitty-specs/` commits, so `move-task --to for_review` refuses with "kitty-specs/ changes are not allowed
+  on lane branches". After its own printed fix (`git restore --source <planning> -- kitty-specs/`),
+  `agent action review` refuses with `LANE_AUTO_REBASE_FAILED: R-STATUS-EVENTS-JSONL-UNION` because the lane deleted
+  coordination-owned status files. The conductor's specify phase creates missions with `--topology lanes`.
+
 - **File a spec-kitty issue.** `docs/guides/how-to/collaboration/build-custom-orchestrator.md` passes
   `--subtasks-complete` on the `for_review` transition. In 3.2.7 the flag is overwritten by completion
   inferred from `mark-status` events (`coordination/status_transition.py`), so following the guide
@@ -67,6 +73,13 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
   - the WP loop on orchestrator-api: implement, review, rework, block, nudge and adopt;
   - a dashboard with per-mission autopilot;
   - end-to-end test on a scratch mission.
+- **v0.3** (2026-12-06):
+  - the whole lifecycle from a brief: specify, plan, tasks, analyze, build, accept, merge, mission review,
+    retrospective;
+  - gates and question cards, and the phase pages;
+  - draft missions;
+  - verified end to end on a scratch project;
+  - closes Tier 1 items 1 and 4.
 - **v0.2** (2026-12-06):
   - agents run spec-kitty's native implement and review flow, with fix-mode prompts, checklists,
     baselines and native verdicts;

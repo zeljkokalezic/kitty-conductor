@@ -1,9 +1,45 @@
 # Kitty Conductor
 
 A thin orchestrator and dashboard for [spec-kitty](https://github.com/spec-kitty/spec-kitty) missions.
+It drives a mission **from a one-line brief to its retrospective** using spec-kitty's own commands. You
+answer the agents' questions and approve at the gates you choose.
+
+## The pipeline
+```
+Specify → Plan → Tasks → Analyze → Build (WP loop) → Accept → Merge → Mission review → Retro
+   ✔ approve  ✔ approve  ✔ approve                              ✔ approve (dry run shown)
+```
+| phase | runs (in a fresh agent session) | done when |
+|---|---|---|
+| Specify | `/spec-kitty.specify <brief>` (missions are created with `--topology lanes`) | `spec.md` exists, and the agent confirmed `PHASE COMPLETE` |
+| Plan | `/spec-kitty.plan` | `plan.md` exists, and the agent confirmed `PHASE COMPLETE` |
+| Tasks | `/spec-kitty.tasks` | finalize-tasks has written WP status |
+| Analyze | `/spec-kitty.analyze` | `analysis-report.md` |
+| Build | the WP loop below | every WP approved |
+| Accept | `/spec-kitty.accept` | `meta.json` has `accepted_by` |
+| Merge | `/spec-kitty.merge` (never pushes) | every WP `done` |
+| Mission review | the `spec-kitty-mission-review` skill (`spec-kitty review`) | `mission-review-report.md` |
+| Retrospective | the `spk-gate-retrospective` skill (`spec-kitty retrospect create`) | `retrospective.yaml` |
+
+How the pipeline works:
+- **Where a mission is** comes from spec-kitty's own artifacts, the same signals as
+  `orchestrator-api design-status`. Missions designed outside the conductor join at their current phase.
+- **Gates:** `gates.pause_after` (default: specify, plan, tasks) and `gates.pause_before` (default: merge)
+  in `conductor.yaml`. The mission page shows each gate with an **Approve** button. The merge gate shows
+  `spec-kitty merge --dry-run`.
+- **Questions:** phase commands are conversations. An agent that needs you writes the question as its last
+  message and ends its turn. Open Decision Moments appear as **question cards** (click an option, or answer in
+  your own words). Either way, the phase page's chat resumes the agent's session with your answer.
+- **New missions:** use **New mission** on the overview. The draft is followed until spec-kitty names the
+  mission, including when the agent recreates it.
+- **Routing:** `routing.design` and `routing.closeout` default to the reviewer agent. Implementation stays
+  with `routing.implement`.
+- **One phase run per project at a time.** Phases share the main checkout and its git commits. Nothing
+  starts while any agent is still working on the mission.
+
+## The WP loop (Build)
 It watches every work package (WP) and dispatches headless agents: implementation goes to one agent,
-review to another, and rework comes back. It stops when every WP is approved; you run
-`spec-kitty accept` / `merge` yourself.
+review to another, and rework comes back.
 
 Agents work the **native spec-kitty way**, the same flow as the `spec-kitty-implement-review` skill.
 The conductor decides who works on what and when, and stays out of the work itself:

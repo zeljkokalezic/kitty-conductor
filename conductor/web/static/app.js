@@ -87,6 +87,7 @@ document.addEventListener("submit", async (e) => {
     const r = await fetch(f.action, { method: "POST", body: new FormData(f) });
     const j = await r.json().catch(() => ({ ok: false, error: r.statusText }));
     if (!j.ok) toast(j.error || "failed");
+    else if (j.url) { location.href = j.url; return; }
     else if (f.hasAttribute("data-reset")) f.reset();
   } catch (err) {
     toast(String(err));
