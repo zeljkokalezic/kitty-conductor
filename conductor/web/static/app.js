@@ -82,7 +82,8 @@ document.addEventListener("submit", async (e) => {
   if (!f.matches("form[data-api]")) return;
   e.preventDefault();
   if (f.dataset.confirm && !confirm(f.dataset.confirm)) return;
-  f.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  const buttons = [...f.querySelectorAll("button")];
+  buttons.forEach((b) => (b.disabled = true));  // no double submit while the request is in flight
   try {
     const r = await fetch(f.action, { method: "POST", body: new FormData(f) });
     const j = await r.json().catch(() => ({ ok: false, error: r.statusText }));
@@ -91,6 +92,9 @@ document.addEventListener("submit", async (e) => {
     else if (f.hasAttribute("data-reset")) f.reset();
   } catch (err) {
     toast(String(err));
+  } finally {
+    // Forms inside live partials are redrawn anyway; static ones (the chat composer) must come back.
+    buttons.forEach((b) => (b.disabled = false));
   }
   refresh();
 });
