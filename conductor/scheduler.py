@@ -117,7 +117,7 @@ class Snapshot:
 
 @dataclass
 class Action:
-    # implement | rework | review | submit | verdict | nudge | block | flag | complete
+    # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold
     kind: str
     wp: str | None = None
     agent: str | None = None
@@ -138,8 +138,14 @@ def _ended_run_action(w: WPInfo, run: Run, nudges: int, max_nudges: int) -> Acti
 
 
 def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int], flags: dict[str, dict],
-           cfg: Config, capacity: dict[str, int], healthy: dict[str, bool], busy_lanes: set[str]) -> list[Action]:
-    """Pure decision table for one mission. No I/O, so it is unit-tested directly."""
+           cfg: Config, capacity: dict[str, int], healthy: dict[str, bool], busy_lanes: set[str],
+           limited: set[str] = frozenset()) -> list[Action]:
+    """Pure decision table for one mission. No I/O, so it is unit-tested directly.
+
+    `limited` holds the agents that are out of Claude plan quota right now. A run that ended without a
+    verdict or hand-off is *held* for such an agent (Action "hold") instead of being nudged, submitted or
+    flagged: the tick loop resumes it on its own once the limit clears. A killed run is never held — a
+    human stopped it, so it still surfaces."""
     if snap.complete:
         return [Action("complete", reason="all work packages approved")]
     actions: list[Action] = []
@@ -175,6 +181,9 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
                 continue
             else:
+                if run.status != "killed" and run.agent in limited:
+                    actions.append(Action("hold", w.wp_id, run.agent))
+                    continue
                 act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
                 if act.kind != "nudge":
                     actions.append(act)
@@ -190,6 +199,9 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 continue  # someone else is reviewing
             if run.kind == "chat":
                 actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+                continue
+            if run.status != "killed" and run.agent in limited:
+                actions.append(Action("hold", w.wp_id, run.agent))
                 continue
             act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
             if act.kind != "nudge":
@@ -235,6 +247,8 @@ class Scheduler:
         self._sk_checked = 0.0
         self.usage: dict[str, usage.Usage] = {}   # Claude plan limits per agent (newest of poll / run logs)
         self._polled: dict[str, usage.Usage] = {}  # by binary: the last `claude -p /usage` reading
+        self.limited: set[str] = set()            # agents out of plan quota now: their ended runs are held
+        self._limit_held: dict[tuple[str, str, str], str] = {}  # (project, mission, wp) -> agent, logged once
         self._usage_lock = asyncio.Lock()
         self._gates_logged: set[tuple[str, str, str]] = set()
         self.next_tick_at = 0.0
@@ -364,6 +378,9 @@ class Scheduler:
                 if u.limited and self.health[name].ok:
                     until = time.strftime("%H:%M", time.localtime(u.resets_at)) if u.resets_at else "reset"
                     self.health[name] = health.Health(False, f"usage limit reached until {until}")
+        # Agents out of quota now: their ended runs are held (not flagged) until the window resets.
+        self.limited = {name for name, u in self.usage.items() if u is not None and u.limited}
+        self._limit_held = {k: a for k, a in self._limit_held.items() if a in self.limited}
 
     # ---- loop ----------------------------------------------------------------
     async def refresh_usage(self) -> None:
@@ -597,9 +614,22 @@ class Scheduler:
         healthy = {a: h.ok for a, h in self.health.items()}
         flags = self.state.flags(project, mission)
         flags = {**flags, **{wp: {} for p, m, wp in self.dispatching if (p, m) == (project, mission)}}
-        for act in decide(snap, latest, nudges, flags, self.cfg, capacity, healthy, busy):
-            if act.kind != "complete":  # the pipeline moves on to accept instead of stopping
+        for act in decide(snap, latest, nudges, flags, self.cfg, capacity, healthy, busy, limited=self.limited):
+            if act.kind == "hold":  # the agent is out of quota: resume it (and say why) once the limit clears
+                self._log_hold(project, mission, act.wp, act.agent)
+            elif act.kind != "complete":  # the pipeline moves on to accept instead of stopping
                 await self.execute(project, mission, act)
+
+    def _log_hold(self, project: str, mission: str, wp: str, agent: str) -> None:
+        """One Activity Log line per paused WP, so a silent wait is explained; repeats after the limit clears."""
+        key = (project, mission, wp)
+        if key in self._limit_held:
+            return
+        self._limit_held[key] = agent
+        u = self.usage.get(agent)
+        until = time.strftime("%H:%M", time.localtime(u.resets_at)) if u and u.resets_at else "shortly"
+        self.state.log(f"paused: {agent} is at its usage limit until {until}; {wp} resumes automatically",
+                       level="info", project=project, mission=mission, wp=wp)
 
     # ---- mission phases ------------------------------------------------------
     async def dispatch_phase(self, project: str, mission: str, phase: str, brief: str = "") -> int | None:

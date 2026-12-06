@@ -38,8 +38,9 @@ CAP = {"strata": 1, "claude": 2}
 OK = {"strata": True, "claude": True}
 
 
-def d(cfg, s, latest=None, nudges=None, flags=None, cap=CAP, healthy=OK, busy=()):
-    return [(a.kind, a.wp, a.agent) for a in decide(s, latest or {}, nudges or {}, flags or {}, cfg, cap, healthy, set(busy))]
+def d(cfg, s, latest=None, nudges=None, flags=None, cap=CAP, healthy=OK, busy=(), limited=()):
+    return [(a.kind, a.wp, a.agent) for a in
+            decide(s, latest or {}, nudges or {}, flags or {}, cfg, cap, healthy, set(busy), limited=set(limited))]
 
 
 def test_ready_planned_goes_to_implementer(cfg):
@@ -72,6 +73,30 @@ def test_review_without_verdict_nudges_then_flags(cfg):
     r = run(role="review", agent="claude")
     assert d(cfg, s, {"WP01": r}) == [("nudge", "WP01", "claude")]
     assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}) == [("flag", "WP01", None)]
+
+
+def test_review_that_died_on_the_usage_limit_is_held_not_flagged(cfg):
+    # budget already spent: normally it would flag, but claude is out of quota -> hold and resume later
+    s = snap(WPInfo("WP01", "in_review", []))
+    r = run(role="review", agent="claude")
+    assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}, limited={"claude"}) == [("hold", "WP01", "claude")]
+    # first nudge is held too, so the budget is not wasted on an agent that cannot work yet
+    assert d(cfg, s, {"WP01": r}, limited={"claude"}) == [("hold", "WP01", "claude")]
+    # once the limit clears the normal decision resumes (here: flag, budget spent)
+    assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}, limited=set()) == [("flag", "WP01", None)]
+
+
+def test_ended_implement_run_is_held_while_its_agent_is_limited(cfg):
+    s = snap(WPInfo("WP01", "in_progress", []))
+    r = run(agent="strata")  # nudges spent -> conductor would submit on its own
+    assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}, limited={"strata"}) == [("hold", "WP01", "strata")]
+    assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}, limited=set()) == [("submit", "WP01", "strata")]
+
+
+def test_killed_run_is_flagged_even_while_the_agent_is_limited(cfg):
+    s = snap(WPInfo("WP01", "in_review", []))
+    r = run(role="review", agent="claude", status="killed")
+    assert d(cfg, s, {"WP01": r}, limited={"claude"}) == [("flag", "WP01", None)]
 
 
 def test_rejected_wp_returns_planned_and_is_reworked(cfg):

@@ -336,6 +336,9 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
 - **Usage limits.** The claude pill shows the plan's 5-hour and 7-day usage. This comes from the
   `rate_limit_event` lines in Claude's own output, so it needs no credentials and is only as fresh as
   the last claude run. While a window is exhausted, the agent counts as unhealthy and nothing is dispatched.
+  A review (or implementation) that ends without a verdict while its agent is out of quota is **held**, not
+  flagged: the conductor logs why it is paused and resumes the agent's own session automatically once the
+  window resets, instead of waking you or spending the nudge budget on an agent that cannot work yet.
 - **spec-kitty gates.** `agent action implement` refuses until `/spec-kitty.analyze` has written a current
   `analysis-report.md`; the conductor flags the WP with that message.
 
