@@ -127,6 +127,72 @@ interviews you on the mission page.
 .venv/bin/pytest -q
 ```
 
+## Local model agents (Strata and Project Maya)
+Any agent in `conductor.yaml` is just a binary that speaks the Claude Code CLI. A local model becomes
+a first-class agent with a two-line wrapper that points Claude Code at the local server instead of
+Anthropic. Two setups work well today:
+
+- **Strata** — a desktop app that loads models locally. It picks a new port and API key on every
+  load, so the `claude-strata` wrapper looks them up each time.
+- **Project Maya** — a local inference server on a fixed address and key, so `claude-maya` needs no
+  discovery.
+
+```yaml
+# conductor.yaml — a local agent is an ordinary agent with a health probe
+agents:
+  claude-strata:
+    binary: claude-strata
+    health: strata            # don't dispatch unless a Strata model is loaded
+    max_parallel: 1           # one local model
+  claude-maya:
+    binary: claude-maya
+    health: maya              # don't dispatch unless Maya's server has a model loaded
+    max_parallel: 1
+```
+
+`health: strata` / `health: maya` makes the conductor probe the local server
+(`http://127.0.0.1:47831/api/native` and `http://127.0.0.1:8080/v1/models`) before every dispatch:
+no model loaded, no runs. The agent pill on the overview shows what's loaded.
+
+The wrappers are thin: only `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` are set. No model name is
+sent, so Claude Code sends its default Claude model name and the local server answers with whatever
+model it has loaded. Auto mode's permission check then runs against that same local model, not
+Anthropic's.
+
+```sh
+#!/bin/sh
+# claude-strata — find the model the Strata app has loaded, then exec Claude Code against it.
+set -eu
+info=$(curl -s --max-time 5 http://127.0.0.1:47831/api/native | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+ready = [i for i in d.get("instances") or [] if i.get("status") == "ready"]
+if not ready:
+    sys.exit("No model is loaded in the Strata app. Load one, then run this again.")
+i = ready[0]
+cfg = json.load(open(os.path.expanduser("~/.strata/data/native-instances/%s.json" % i["id"])))
+print(i["port"], cfg["api_key"], i["apiModelId"])
+') || { echo "Strata app is not running or no model is loaded." >&2; exit 1; }
+set -- $info "$@"
+port=$1 key=$2; shift 2
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
+export ANTHROPIC_AUTH_TOKEN="$key"
+exec claude "$@"
+```
+
+```sh
+#!/bin/sh
+# claude-maya — Project Maya listens on a fixed port and key; nothing to discover.
+set -eu
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+export ANTHROPIC_AUTH_TOKEN="maya"
+exec claude "$@"
+```
+
+Put both on your `PATH` (e.g. `~/.local/bin`) and reference them as `binary:` in `conductor.yaml`.
+Local agents are free to run as much as you like — a good fit for `routing.implement`, with a hosted
+Claude agent as the reviewer (`routing.review` must differ from `implement`).
+
 ## The pipeline
 ```
 Specify → Plan → Tasks → Analyze → Build (WP loop) → Accept → Merge → Mission review → Retro
