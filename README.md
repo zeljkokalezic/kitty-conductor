@@ -9,30 +9,38 @@ approve at the gates you choose.
 
 ## How it works
 ```mermaid
-flowchart LR
-    you(["👤 you"])
+sequenceDiagram
+    actor You
+    participant C as Kitty Conductor
+    participant P as Phase agents
+    participant S as spec-kitty
+    participant I as Implementer agent
+    participant R as Reviewer agent
 
-    subgraph phases ["Design pipeline — each phase runs in a fresh agent session"]
-        direction TB
-        specify["Specify<br/>agent interviews you"] --> plan["Plan"] --> tasks["Tasks<br/>work packages"] --> analyze["Analyze"]
+    You->>C: one-line brief (New mission)
+    loop Specify → Plan → Tasks → Analyze<br/>fresh agent session per phase
+        C->>P: run the phase command
+        P->>S: write specs, plans, work packages
+        P-->>You: questions (question cards)
+        You-->>P: answers
+        C-->>You: gate — Approve
     end
-
-    subgraph build ["Build — the WP loop"]
-        direction TB
-        impl["Implementer agent"] -- for_review --> reviewer["Reviewer agent"]
-        reviewer -- "review-feedback → rework" --> impl
+    loop per work package, until all approved
+        C->>I: agent action implement (worktree prepared)
+        I->>S: build, then move-task → for_review
+        I-->>You: playtest or judgment call (WP chat)
+        You-->>I: your answer
+        C->>R: agent action review
+        alt requirements met
+            R->>S: move-task → approved
+        else changes needed
+            R->>S: review-feedback-N.md → planned (fix mode)
+        end
     end
-
-    subgraph closeout ["Closeout"]
-        direction TB
-        accept["Accept"] --> gate{"Merge gate<br/>dry run shown"} --> merge["Merge<br/>never pushes"] --> mreview["Mission review"] --> retro["Retrospective"]
-    end
-
-    you -->|"one-line brief"| specify
-    analyze --> impl
-    reviewer -->|"every WP approved"| accept
-    you -.->|"approve gates · answer question cards"| phases
-    you -.->|"chat with agents · reply to flagged WPs"| build
+    C-->>You: merge gate — dry run shown, Approve
+    You->>C: approve
+    C->>S: accept → merge (never pushes)
+    C->>P: mission review → retrospective
 ```
 
 The conductor reads where a mission is from spec-kitty's own artifacts and decides who runs when.
