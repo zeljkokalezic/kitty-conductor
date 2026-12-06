@@ -49,7 +49,9 @@ class Runner:
                         self.stop(run.id, reason="timeout")
                         ended.append(run.id)
                     continue
-                self._finish(run.id, None, "lost")
+                # It ran to the end if its log has a result event (adopted across a conductor restart).
+                ended_ok = "is_error" in parse_result(self.log_path(run.id))
+                self._finish(run.id, None, "succeeded" if ended_ok else "lost")
                 ended.append(run.id)
                 continue
             code = proc.poll()

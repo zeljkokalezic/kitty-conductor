@@ -638,3 +638,19 @@ def test_dispatch_flags_bulk_edit_and_passes_the_acknowledgement(tmp_path, cfg):
     assert "WP01" not in st.flags(proj, "m") and NOT_BULK_EDIT in st.approvals(proj, "m")
     asyncio.run(sch.implement(proj, "m", "WP01", "claude"))
     assert calls == [False, True]
+
+
+def test_run_adopted_across_restart_is_judged_by_its_log(tmp_path):
+    from conductor.runner import Runner
+    st = State(tmp_path / "db")
+    rn = Runner(st, tmp_path)
+    done = st.add_run(project="p", mission="m", wp="WP01", role="implement", kind="primary", agent="claude")
+    gone = st.add_run(project="p", mission="m", wp="WP02", role="implement", kind="primary", agent="claude")
+    for rid in (done, gone):
+        st.update_run(rid, pid=2 ** 22 + 12345)  # a pid that isn't running, started by an earlier conductor
+    rn.log_path(done).parent.mkdir(parents=True, exist_ok=True)
+    rn.log_path(done).write_text('{"type":"result","is_error":false,"result":"WP01 handed to review","total_cost_usd":1}\n')
+    rn.log_path(gone).write_text('{"type":"assistant","message":{"content":[]}}\n')
+    assert sorted(rn.reap(60)) == sorted([done, gone])
+    assert st.run(done).status == "succeeded" and st.run(done).summary == "WP01 handed to review"
+    assert st.run(gone).status == "lost"
