@@ -20,7 +20,7 @@ LABELS = {"specify": "Specify", "plan": "Plan", "tasks": "Tasks", "analyze": "An
 
 # What each phase leaves behind (shown on the phase page, used in nudges).
 ARTIFACT = {"specify": "spec.md", "plan": "plan.md", "tasks": "tasks.md", "analyze": "analysis-report.md",
-            "accept": "meta.json (accepted_by)", "merge": "all WPs done", "mission-review": "mission-review-report.md",
+            "accept": "meta.json (accepted_by)", "merge": "all WPs done", "mission-review": "mission-review-report.md (or mission-review.md)",
             "retrospective": "retrospective.yaml"}
 
 # The prompt each phase starts with. Slash commands must be the very first thing in the prompt.
@@ -32,7 +32,10 @@ COMMAND = {
     "accept": "/spec-kitty.accept --mission {mission}",
     "merge": "/spec-kitty.merge --mission {mission}",
     "mission-review": ("Use the spec-kitty-mission-review skill to review the merged mission {mission} "
-                       "(it runs `spec-kitty review --mission {mission}` and writes mission-review-report.md). "
+                       "(it runs `spec-kitty review --mission {mission}`, which writes mission-review-report.md; if that "
+                       "command can't run, write your report to kitty-specs/{mission}/mission-review.md). Its dead-code scan only "
+                       "understands Python: on a project without Python sources it reports 'undeterminable' and a "
+                       "fail verdict; say so in your summary as a tool limitation, not a finding. "
                        "Record follow-ups; do not change code."),
     "retrospective": ("Use the spk-gate-retrospective skill for mission {mission}: author the retrospective with "
                       "`spec-kitty retrospect create --mission {mission}` if it doesn't exist yet (verify it if it "
@@ -141,6 +144,11 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         # answers on the phase page, or presses Retry. Never auto-nudge a question away.
         if run.status == "killed":
             return PhaseAction("flag", phase, f"run {run.id} was stopped")
+        if COMPLETE_MARKER in (run.summary or ""):
+            # The agent believes it's done but spec-kitty's artifact isn't there: nothing for the human to
+            # answer, the agent wrote something else (or somewhere else). Say so instead of "waiting for you".
+            return PhaseAction("flag", phase, f"{run.agent} says {LABELS[phase]} is complete, but "
+                                              f"{ARTIFACT[phase]} is missing: tell it where it must be, or Retry")
         if run.kind == "chat":
             return PhaseAction("flag", phase, CHAT_WAITING)
         return PhaseAction("flag", phase, f"{run.agent} stopped before {ARTIFACT[phase]} was written: read its last "

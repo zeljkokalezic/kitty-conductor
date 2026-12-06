@@ -6,7 +6,7 @@ import pytest
 
 from conductor.agents import ClaudeAdapter
 from conductor.config import AgentCfg, Config, Limits, Permissions, ProjectCfg, Routing
-from conductor.kitty import KittyError, parse_action_output, parse_envelope
+from conductor.kitty import Kitty, KittyError, parse_action_output, parse_envelope
 from conductor.scheduler import Snapshot, WPInfo, decide, run_outcome
 from conductor.state import Run, State
 
@@ -22,10 +22,11 @@ def cfg(tmp_path):
     )
 
 
-def run(id=1, role="implement", status="succeeded", kind="primary", agent="strata", outcome=None, wp="WP01"):
+def run(id=1, role="implement", status="succeeded", kind="primary", agent="strata", outcome=None, wp="WP01",
+        summary=None):
     return Run(id=id, project="p", mission="m", wp=wp, role=role, kind=kind, parent_id=None, agent=agent,
                status=status, pid=1, session_id="s", workspace="/w", prompt_file=None, log_path=None, cmd=None,
-               exit_code=0, cost_usd=None, summary=None, error=None,
+               exit_code=0, cost_usd=None, summary=summary, error=None,
                outcome=json.dumps(outcome) if outcome else None, meta=None, started_at=time.time(), ended_at=None)
 
 
@@ -507,3 +508,54 @@ def test_draft_is_adopted_after_specify_and_follows_a_recreated_mission(tmp_path
     sch.missions = {proj: [{"mission_slug": "old"}, {"mission_slug": "m-lanes"}]}
     asyncio.run(sch.draft_step(st.drafts()[0]))
     assert st.drafts()[0]["mission"] == "m-lanes" and st.run(rid).mission == "m-lanes"
+
+
+def test_phase_complete_without_artifact_says_so_not_waiting_for_you():
+    merged = dict(DESIGNED, wps_approved=2, wps_done=2, accepted=True)
+    r = run(role="mission-review", wp="mission-review", agent="claude", kind="chat", summary="done.\n\nPHASE COMPLETE")
+    a = np_(st_(**merged), latest={"mission-review": r})
+    assert (a.kind, a.phase) == ("flag", "mission-review")
+    assert "says Review is complete" in a.reason and a.reason != pl.CHAT_WAITING
+    plain = run(role="mission-review", wp="mission-review", agent="claude", kind="chat", summary="Which option?")
+    assert np_(st_(**merged), latest={"mission-review": plain}).reason == pl.CHAT_WAITING
+
+
+def test_hand_written_mission_review_counts(tmp_path):
+    k = Kitty.__new__(Kitty)
+    k.mission_dir = lambda project, mission: tmp_path
+    assert not k.review_report(tmp_path, "m").exists()
+    (tmp_path / "mission-review.md").write_text("# report")
+    assert k.review_report(tmp_path, "m").name == "mission-review.md"
+    (tmp_path / "mission-review-report.md").write_text("verdict")
+    assert k.review_report(tmp_path, "m").name == "mission-review-report.md"
+
+
+def test_spec_kitty_health_needs_pytest_in_its_own_python(tmp_path, monkeypatch):
+    from conductor import health
+    import sys
+    good = tmp_path / "sk-good"
+    good.write_text(f"#!{sys.executable}\nprint('hi')\n"); good.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert health.interpreter("sk-good") == sys.executable
+    assert health.check_spec_kitty("sk-good").ok  # the test venv has pytest
+    bad_py = tmp_path / "python-nopytest"
+    bad_py.write_text("#!/bin/sh\nexit 1\n"); bad_py.chmod(0o755)
+    bad = tmp_path / "sk-bad"
+    bad.write_text(f"#!{bad_py}\n"); bad.chmod(0o755)
+    h = health.check_spec_kitty("sk-bad")
+    assert not h.ok and "pytest" in h.detail
+    assert not health.check_spec_kitty("missing-binary").ok
+
+
+def test_phase_notes_steer_around_refused_command_forms(tmp_path):
+    ad = ClaudeAdapter(AgentCfg(binary="claude"), Permissions())
+    for role in ("implement", "mission-review"):
+        argv = ad.start(role, "p", Path("/w"), "sid").argv
+        note = argv[argv.index("--append-system-prompt") + 1]
+        assert "git -C" in note and "{shell}" not in note
+    from conductor.agents import Sandbox
+    sb = Sandbox(read_only=[tmp_path / "reviews"], scratch=tmp_path / "s")
+    argv = ad.start("mission-review", "p", Path("/w"), "sid", sb).argv
+    assert str(tmp_path / "reviews") in argv
+    deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
+    assert f"Write(/{tmp_path / 'reviews'}/**)" in deny

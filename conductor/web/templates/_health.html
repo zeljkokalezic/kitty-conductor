@@ -12,3 +12,6 @@
     {%- endif %}
   </span>
 {% endfor %}
+{% if spec_kitty_health and not spec_kitty_health.ok %}
+  <span class="pill bad" title="{{ spec_kitty_health.detail }}">spec-kitty · {{ spec_kitty_health.detail }}</span>
+{% endif %}

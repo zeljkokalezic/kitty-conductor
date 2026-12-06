@@ -216,8 +216,13 @@ class Kitty:
                             "final_answer": e.get("final_answer"), "created_at": e.get("created_at")})
         return out
 
+    REVIEW_REPORTS = ("mission-review-report.md", "mission-review.md")
+
     def review_report(self, project: Path, mission: str) -> Path:
-        return self.mission_dir(project, mission) / "mission-review-report.md"
+        """`spec-kitty review` writes mission-review-report.md; when that command can't run, the
+        spec-kitty-mission-review skill's hand-written report (mission-review.md) counts too."""
+        mdir = self.mission_dir(project, mission)
+        return next((mdir / n for n in self.REVIEW_REPORTS if (mdir / n).exists()), mdir / self.REVIEW_REPORTS[0])
 
     def retrospective(self, project: Path, mission: str) -> Path | None:
         """kitty-specs/<slug>/retrospective.yaml (canonical), or the legacy .kittify/missions/<id>/ record."""

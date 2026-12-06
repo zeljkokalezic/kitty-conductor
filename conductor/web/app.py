@@ -89,7 +89,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     tpl.env.filters["md"] = lambda text: Markup(_MD.render(text or ""))
 
     def ctx(request: Request, **kw) -> dict:
-        return {"request": request, "cfg": sched.cfg, "health": sched.health, "usage": sched.usage,
+        return {"request": request, "cfg": sched.cfg, "health": sched.health, "spec_kitty_health": sched.spec_kitty_health, "usage": sched.usage,
                 "usage_next_at": sched.usage_next_at, **kw}
 
     def ok(**kw) -> JSONResponse:

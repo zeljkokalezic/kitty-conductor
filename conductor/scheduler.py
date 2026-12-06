@@ -210,6 +210,8 @@ class Scheduler:
         self.missions: dict[str, list[dict]] = {}
         self._missions_at = 0.0
         self.health: dict[str, health.Health] = {}
+        self.spec_kitty_health = health.Health(True, "not checked yet")  # spec-kitty's own install
+        self._sk_checked = 0.0
         self.usage: dict[str, usage.Usage] = {}   # Claude plan limits per agent (newest of poll / run logs)
         self._polled: dict[str, usage.Usage] = {}  # by binary: the last `claude -p /usage` reading
         self._usage_lock = asyncio.Lock()
@@ -235,7 +237,9 @@ class Scheduler:
     def sandbox(self, project: str, mission: str, run_id: int, role: str = "implement") -> Sandbox:
         scratch = self.cfg.data_dir / "scratch" / str(run_id)
         if role in pl.PHASE_ROLES:  # phases write kitty-specs/ (through spec-kitty) from the project root
-            return Sandbox(read_only=[], scratch=scratch)
+            # Close-out phases audit the whole mission, including review cycles the conductor kept outside it.
+            records = self.reviews_dir / project / mission
+            return Sandbox(read_only=[records] if role in pl.CLOSEOUT and records.is_dir() else [], scratch=scratch)
         return Sandbox(read_only=[self.kitty.mission_dir(self.project_path(project), mission)], scratch=scratch)
 
     def policy(self, agent: str) -> dict:
@@ -308,6 +312,9 @@ class Scheduler:
         return snap
 
     async def refresh_health(self) -> None:
+        if time.time() - self._sk_checked > 300:  # cheap, but it starts a Python: every 5 minutes is plenty
+            self._sk_checked = time.time()
+            self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
         results = await asyncio.gather(*(asyncio.to_thread(health.check, a) for a in self.cfg.agents.values()))
         self.health = dict(zip(self.cfg.agents, results))
         recent = self.state.runs(limit=40)
@@ -504,6 +511,12 @@ class Scheduler:
         if wp_busy:
             latest["build"] = wp_busy
         flags = self.state.flags(project, mission)
+        # A flag on a phase whose artifact has since appeared (and was confirmed) is stale: the question it
+        # raised is answered. Unconfirmed phases keep theirs: that flag is about the phase being "done" early.
+        for ph in [k for k in flags if k in pl.PHASE_ROLES]:
+            if pl.phase_done(ph, st) and ph not in st.unconfirmed and not (latest.get(ph) and latest[ph].active):
+                self.state.clear_flag(project, mission, ph)
+                del flags[ph]
         pflags = {k: v for k, v in flags.items() if k in pl.PHASE_ROLES}
         pflags.update({ph: {} for p, m, ph in self.dispatching if (p, m) == (project, mission) and ph in pl.PHASE_ROLES})
         approvals = self.state.approvals(project, mission)
@@ -561,6 +574,13 @@ class Scheduler:
         """Run a phase's own spec-kitty command in a fresh agent session in the project root."""
         key = (project, mission, phase)
         if key in self.dispatching:
+            return None
+        if phase == "mission-review" and not self.spec_kitty_health.ok:  # recheck now: Retry after the fix works
+            self._sk_checked = time.time()
+            self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
+        if phase == "mission-review" and not self.spec_kitty_health.ok:
+            # The agent would only hit the same refusal and fall back to a hand-written review.
+            self.flag(project, mission, phase, f"spec-kitty: {self.spec_kitty_health.detail}, then Retry")
             return None
         active = self.state.runs(active=True)
         if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):

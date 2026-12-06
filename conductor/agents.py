@@ -34,7 +34,7 @@ SYSTEM_NOTE = (
     "kitty-specs/ on a lane branch from the planning branch and committing), run exactly those commands and retry; "
     "block only if the printed remediation fails or there is none. "
     "Prefer simple commands: each part of a compound command (;, &&, |) must be on the allowlist, and "
-    "commands that write through $VARIABLES are refused. "
+    "commands that write through $VARIABLES are refused. " + "{shell}"
     "A refused command is not evidence: if you could not check something, say you could not check it, "
     "never report what you guessed the result would be. "
     "Long-running processes (dev servers, previews, benchmarks) die with your session, so never start them "
@@ -66,8 +66,19 @@ PHASE_NOTE = (
     "while you are waiting for the human. Never push to a remote. "
     "A refused command is not evidence: if you could not check something, say so. "
     "Prefer simple commands: each part of a compound command (;, &&, |) must be on the allowlist, and commands "
-    "that write through $VARIABLES are refused. "
+    "that write through $VARIABLES are refused. " + "{shell}"
+    "If spec-kitty fails because of its own installation (a missing package in its environment, a broken "
+    "install), do not repair or investigate the install: quote the exact error in your final message and carry "
+    "on with the rest of the phase by hand where the command's instructions allow it. "
     "Long-running processes die with your session: start dev servers with `{service} start -- <command>`."
+)
+
+# Command forms Claude Code refuses without a human to approve them (seen in conductor runs).
+SHELL_NOTE = (
+    "Run git in another directory with `git -C <path> ...`, never `cd <path> && git ...` (that form needs an "
+    "approval nobody can give). Command substitution like $(...) or backticks is refused: run the inner "
+    "command first and use its output. Only read files inside your working directories and the extra "
+    "directories you were given. "
 )
 
 
@@ -115,7 +126,7 @@ class Launch:
 @dataclass
 class Sandbox:
     """What a run may touch besides its worktree."""
-    read_only: list[Path]     # e.g. the mission's kitty-specs dir: readable, Edit/Write denied
+    read_only: list[Path]     # e.g. the mission's kitty-specs dir, the conductor's review records: Edit/Write denied
     scratch: Path             # per-run $TMPDIR, read/write
 
 
@@ -126,9 +137,10 @@ class ClaudeAdapter:
 
     def _common(self, role: str, sb: Sandbox | None) -> list[str]:
         if role in PHASE_ROLES:
-            note = PHASE_EXTRA.get(role, "") + PHASE_NOTE.format(phase=role, service=SERVICE_BIN)
+            note = PHASE_EXTRA.get(role, "") + PHASE_NOTE.format(phase=role, service=SERVICE_BIN, shell=SHELL_NOTE)
         else:
-            note = SYSTEM_NOTE.format(service=SERVICE_BIN) + (" " + REVIEW_NOTE if role == "review" else "")
+            note = (SYSTEM_NOTE.format(service=SERVICE_BIN, shell=SHELL_NOTE)
+                    + (" " + REVIEW_NOTE if role == "review" else ""))
         if sb:
             note += f" Scratch directory for this run (read/write; use this literal path, not /tmp): {sb.scratch}"
         # Reviewers run in default mode: any edit not explicitly allowed below is refused (no human to ask).
@@ -155,9 +167,7 @@ class ClaudeAdapter:
             if role == "review":
                 allow += [f"Write(/{d}/tasks/*/review-feedback-*.md)" for d in sb.read_only]
                 allow += [f"Write(/{sb.scratch}/**)", f"Edit(/{sb.scratch}/**)"]
-            elif role in PHASE_ROLES:
-                pass  # phases write kitty-specs/ through spec-kitty's own commands
-            else:
+            else:  # phases write kitty-specs/ through spec-kitty (it isn't in their read_only list)
                 for d in sb.read_only:
                     deny += [f"Edit(/{d}/**)", f"Write(/{d}/**)", f"NotebookEdit(/{d}/**)"]
         if deny:

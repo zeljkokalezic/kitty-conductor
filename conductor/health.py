@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -30,4 +32,38 @@ def check(cfg: AgentCfg) -> Health:
         if not ready:
             return Health(False, "no model loaded in Strata")
         return Health(True, f"Strata: {ready[0].get('apiModelId', 'model ready')}")
+    return Health(True, "ready")
+
+
+def interpreter(binary: str) -> str | None:
+    """The Python that runs a console script (pipx / uv tool / venv): its shebang, else a sibling python."""
+    path = shutil.which(binary)
+    if not path:
+        return None
+    real = Path(path).resolve()
+    try:
+        first = real.read_bytes()[:400].split(b"\n", 1)[0].decode()
+    except OSError:
+        first = ""
+    if first.startswith("#!") and "python" in first and " " not in first[2:].strip():
+        return first[2:].strip()
+    sib = real.parent / "python"
+    return str(sib) if sib.exists() else None
+
+
+def check_spec_kitty(binary: str) -> Health:
+    """spec-kitty is installed, and its own interpreter has pytest: `spec-kitty review` (the mission review
+    phase) refuses to run without it (MISSION_REVIEW_TEST_EXTRA_MISSING)."""
+    if not shutil.which(binary):
+        return Health(False, f"{binary} not found on PATH")
+    py = interpreter(binary)
+    if not py:
+        return Health(True, "ready (could not find its Python to check for pytest)")
+    try:
+        r = subprocess.run([py, "-c", "import pytest"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return Health(True, f"ready (pytest check failed: {e})")
+    if r.returncode != 0:
+        fix = "pipx inject spec-kitty-cli pytest" if "/pipx/" in py else f"{py} -m pip install pytest"
+        return Health(False, f"pytest missing from spec-kitty's Python, so `spec-kitty review` can't run: {fix}")
     return Health(True, "ready")
