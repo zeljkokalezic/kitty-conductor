@@ -4,6 +4,84 @@ A thin orchestrator and dashboard for [spec-kitty](https://github.com/spec-kitty
 It drives a mission **from a one-line brief to its retrospective** using spec-kitty's own commands. You
 answer the agents' questions and approve at the gates you choose.
 
+![Overview](docs/screenshots/overview.png)
+
+## What it does
+- **Full mission pipeline.** Specify → Plan → Tasks → Analyze → Build → Accept → Merge → Mission review → Retro,
+  each phase run in a fresh agent session, with approve gates where you want them.
+- **Autonomous WP loop.** Work packages are dispatched to headless agents: one implements, another reviews,
+  rework comes back. The conductor watches the lanes, reads the outcome, and steps in only when something goes wrong.
+- **Human in the loop, your way.** Decision moments appear as question cards, gates have Approve buttons,
+  and any agent can ask you a question mid-run. You answer in the browser.
+- **Sandboxed by default.** No bypass flags: implementers get `acceptEdits` plus an allowlist, reviewers can't
+  write code at all, and spec-kitty commands are scoped per role.
+- **Safety rails.** Review-cycle budgets, stalled-agent nudges, usage-limit awareness for local model servers,
+  one dispatch at a time per WP and per worktree.
+
+## Screenshots
+| | |
+|---|---|
+| ![Mission board](docs/screenshots/mission.png) | ![WP detail](docs/screenshots/wp.png) |
+| **Mission board** — phase strip, WP lanes, autopilot toggle | **WP detail** — chat with the agent, reviews, services |
+| ![Run transcript](docs/screenshots/run.png) | ![Settings](docs/screenshots/settings.png) |
+| **Live run transcript** — every agent run streamed over SSE | **Settings** — routing, limits and tool allowlists, editable live |
+
+## Install
+Requires Python 3.11+, the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) (and the
+`spec-kitty` CLI on your `PATH`).
+
+```bash
+git clone https://github.com/zeljkokalezic/kitty-conductor.git
+cd kitty-conductor
+python3 -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+```
+
+## Run
+Point a `conductor.yaml` at your project(s) and start the dashboard:
+
+```bash
+.venv/bin/kitty-conductor serve --config conductor.yaml   # http://127.0.0.1:9300
+```
+
+A minimal config:
+
+```yaml
+projects:
+  - path: /path/to/your/game     # a repo with spec-kitty set up
+
+agents:
+  claude:
+    binary: claude
+    max_parallel: 2
+
+routing:
+  implement: claude
+  review: claude                 # must differ from implement
+
+limits:
+  max_review_cycles: 3
+  max_nudges: 1
+  run_timeout_min: 60
+  tick_seconds: 5
+
+data_dir: .conductor
+port: 9300
+```
+
+Configure projects, agents, routing, limits, tool allowlists and the policy in `conductor.yaml`.
+Routing and limits can also be edited from `/settings`. Per-mission autopilot is off by default;
+toggle it on the overview or the mission board.
+
+### New missions
+Use **New mission** on the overview: write a one-line brief (or paste a plan) and the specify agent
+interviews you on the mission page.
+
+### Tests
+```bash
+.venv/bin/pytest -q
+```
+
 ## The pipeline
 ```
 Specify → Plan → Tasks → Analyze → Build (WP loop) → Accept → Merge → Mission review → Retro
@@ -120,17 +198,7 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
 - **spec-kitty gates.** `agent action implement` refuses until `/spec-kitty.analyze` has written a current
   `analysis-report.md`; the conductor flags the WP with that message.
 
-## Run
-```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/kitty-conductor serve --config conductor.yaml   # http://127.0.0.1:9300
-.venv/bin/pytest -q
-```
-
-Configure projects, agents, routing, limits, tool allowlists and the policy in `conductor.yaml`.
-Routing and limits can also be edited from `/settings`. Per-mission autopilot is off by default;
-toggle it on the overview or the mission board.
-
+## State
 State lives in `.conductor/`:
 - `conductor.db`: runs, autopilot flags, needs-human flags and the activity feed;
 - `runs/<id>.jsonl`: each agent's stream-json transcript, shown live on `/runs/<id>`;
