@@ -136,6 +136,28 @@ interviews you on the mission page.
 ```
 
 ## Local model agents (Strata and Project Maya)
+
+### Why hybrid inference
+The main motivation: a frontier model is worth its price on the work that needs judgment — the spec,
+the plan, the review, the checks — while implementation is the bulk of the tokens and doesn't need one.
+So the local model implements and the frontier model reviews, and the money goes where it changes
+outcomes.
+
+This works because a good local model is now fast and capable enough to carry the implementation load.
+On one machine (single RTX 3090, 256GB DDR4 in octa-channel, Threadripper PRO):
+
+| | |
+|---|---|
+| model | Qwen4-35B-A3B (MoE, 3B active), UD Q4_K_XL quant |
+| decode | ~150–250 tok/s per request (~120 tok/s lifetime average) |
+| prefill | ~4,700 tok/s |
+| first token | <1s on a 90K-token prompt — the conversation cache reuses almost all of it |
+
+The numbers come from the Strata app itself: `http://127.0.0.1:47831/api/native` exposes `metrics`
+with lifetime totals (`output_tokens` / `decode_ms`), per-request `tok_s` and `prefill_tok_s_mean`,
+plus GPU/RAM utilization — enough to measure your own setup instead of trusting benchmarks.
+
+### The wrappers
 Any agent in `conductor.yaml` is just a binary that speaks the Claude Code CLI. A local model becomes
 a first-class agent with a two-line wrapper that points Claude Code at the local server instead of
 Anthropic. Two setups work well today:
