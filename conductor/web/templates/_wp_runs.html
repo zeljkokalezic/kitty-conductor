@@ -1,0 +1,23 @@
+{% set newest = runs[0].id if runs else '' %}
+<div class="run-tabs" data-newest="{{ newest }}">
+{% for r in runs %}
+  <a class="run-tab {{ 'sel' if r.id == selected }} {{ 'live' if r.active }}" href="?run={{ r.id }}" data-run="{{ r.id }}"
+     title="{{ r.agent }} · {{ r.status }}{{ ' · ' ~ r.duration|dur }}">
+    #{{ r.id }} {{ r.kind if r.kind != 'primary' else r.role }}
+    <span class="status {{ r.status }}">{{ '●' if r.active else r.status }}</span>
+    {% set tag = r.result.get('status') or r.result.get('verdict') %}{% if tag %}<span class="badge">{{ tag }}</span>{% endif %}
+  </a>
+{% endfor %}
+</div>
+{% for r in runs if r.id == selected %}
+<div class="run-sum small">
+  <b>{{ r.agent }}</b> · {{ r.role }}{% if r.kind != 'primary' %} ({{ r.kind }}){% endif %} ·
+  <span class="status {{ r.status }}">{{ r.status }}</span> · started {{ r.started_at|ago }} · {{ r.duration|dur }}
+  {% if r.cost_usd %} · ${{ '%.2f'|format(r.cost_usd) }}{% endif %}
+  · <a href="/runs/{{ r.id }}">details</a> · <a href="/runs/{{ r.id }}/prompt" target="_blank">prompt</a>
+  {% if r.active %}
+    <form data-api action="/api/runs/{{ r.id }}/stop" data-confirm="Stop run #{{ r.id }}?"><button class="danger">Stop</button></form>
+  {% endif %}
+  {% if r.error %}<pre class="err">{{ r.error }}</pre>{% endif %}
+</div>
+{% endfor %}

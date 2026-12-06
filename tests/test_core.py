@@ -180,3 +180,57 @@ def test_wp_subtasks_reads_frontmatter_roster(tmp_path):
     (tasks / "WP01-x.md").write_text("---\nwork_package_id: WP01\ntitle: X\nsubtasks:\n- T001\n- T002\n---\n# body\n")
     (tasks / "WP010-y.md").write_text("---\nwork_package_id: WP010\nsubtasks:\n- T099\n---\n")
     assert Kitty().wp_subtasks(tmp_path, "m", "WP01") == ["T001", "T002"]
+
+
+def test_prior_feedback_reaches_implementer_and_reviewer(tmp_path, cfg):
+    from conductor.kitty import Kitty
+    from conductor.runner import Runner
+    from conductor.scheduler import Scheduler
+    cfg.data_dir = tmp_path / "data"
+    proj = cfg.projects[0].path
+    d = proj / "kitty-specs" / "m" / "tasks" / "WP03-gen"
+    d.mkdir(parents=True)
+    (d / "review-cycle-1.md").write_text("old")
+    (d / "review-cycle-2.md").write_text("# cycle 2\n**Verdict: changes requested** fix the catch body")
+    st = State(tmp_path / "db")
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
+    name = proj.name
+    sch.snapshots[(name, "m")] = snap(WPInfo("WP03", "planned", [], cycles=2, ready=True))
+    sch.snapshots[(name, "m")].project = name
+    cycle, path, text = sch.prior_feedback(name, "m", "WP03")
+    assert cycle == 2 and "catch body" in text
+    assert "catch body" in sch._feedback_section(name, "m", "WP03")
+    assert "catch body" in sch._prior_review_section(name, "m", "WP03", WPInfo("WP03", "for_review", [], cycles=2))
+    # a WP that was never rejected gets no feedback section
+    assert sch._prior_review_section(name, "m", "WP03", WPInfo("WP03", "for_review", [])) == ""
+
+
+def test_current_run_prefers_active_over_newer_finished(tmp_path):
+    st = State(tmp_path / "db")
+    a = st.add_run(project="p", mission="m", wp="WP01", role="review", agent="claude")
+    b = st.add_run(project="p", mission="m", wp="WP01", role="review", agent="claude")
+    st.update_run(b, status="killed")
+    assert st.current_run("p", "m", "WP01").id == a
+    st.update_run(a, status="succeeded")
+    assert st.current_run("p", "m", "WP01").id == b
+
+
+def test_one_line_activity_summary():
+    from conductor.scheduler import _one_line
+    assert _one_line("Done.\n\n- a\n- b\n<status>done</status>") == "Done. - a - b done"
+    assert len(_one_line("x" * 2000, 100)) == 100 and _one_line(None) == ""
+
+
+def test_sandbox_flags(tmp_path):
+    from conductor.agents import Sandbox
+    ad = ClaudeAdapter(AgentCfg(binary="claude"), Permissions(allowed_tools=["Read"], review_allowed_tools=["Read"]))
+    sb = Sandbox(read_only=[Path("/repo/kitty-specs/m")], scratch=tmp_path / "scratch" / "7")
+    for role in ("implement", "review"):
+        launch = ad.start(role, "p", Path("/w"), "sid", sb)
+        argv = launch.argv
+        assert ["--add-dir", "/repo/kitty-specs/m"] == argv[argv.index("--add-dir"):argv.index("--add-dir") + 2]
+        assert str(sb.scratch) in argv
+        deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
+        assert "Edit(//repo/kitty-specs/m/**)" in deny and "Write(//repo/kitty-specs/m/**)" in deny
+        assert ("Edit" in deny) == (role == "review")
+        assert launch.env["TMPDIR"] == str(sb.scratch) and sb.scratch.is_dir()

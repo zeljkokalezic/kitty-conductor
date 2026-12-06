@@ -1,0 +1,3 @@
+{% for name, h in health.items() %}
+  <span class="pill {{ 'ok' if h.ok else 'bad' }}" title="{{ h.detail }}">{{ name }} · {{ h.detail }}</span>
+{% endfor %}

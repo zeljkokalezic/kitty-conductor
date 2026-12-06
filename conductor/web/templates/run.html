@@ -7,20 +7,10 @@
     <h1>Run #{{ run.id }} · {{ run.wp }} {{ run.kind if run.kind != 'primary' else run.role }} by {{ run.agent }}</h1>
   </div>
   {% if run.active %}
-  <form data-api action="/api/runs/{{ run.id }}/stop" data-confirm="Stop run #{{ run.id }}?"><button class="danger">Stop</button></form>
+  <form data-api action="/api/runs/{{ run.id }}/stop" data-confirm="Stop run #{{ run.id }}?" id="stop-run"><button class="danger">Stop</button></form>
   {% endif %}
 </div>
-<dl class="facts">
-  <dt>Status</dt><dd><span class="status {{ run.status }}" id="run-status">{{ run.status }}</span>
-    {% if run.exit_code is not none %} exit {{ run.exit_code }}{% endif %}
-    {% set tag = run.result.get('status') or run.result.get('verdict') %}{% if tag %}<span class="badge">{{ tag }}</span>{% endif %}</dd>
-  <dt>Workspace</dt><dd class="mono">{{ run.workspace }}</dd>
-  <dt>Session</dt><dd class="mono">{{ run.session_id }}{% if run.parent_id %} · resumes/follows <a href="/runs/{{ run.parent_id }}">#{{ run.parent_id }}</a>{% endif %}</dd>
-  <dt>Started</dt><dd>{{ run.started_at|ago }} · {{ run.duration|dur }}{% if run.cost_usd %} · ${{ '%.2f'|format(run.cost_usd) }}{% endif %}</dd>
-  <dt>Prompt</dt><dd><a href="/runs/{{ run.id }}/prompt">view prompt sent</a></dd>
-  {% if run.error %}<dt>Error</dt><dd><pre class="err">{{ run.error }}</pre></dd>{% endif %}
-  {% if run.result.get('feedback') or run.result.get('reason') %}<dt>Agent says</dt><dd><pre>{{ run.result.get('feedback') or run.result.get('reason') }}</pre></dd>{% endif %}
-</dl>
+<div data-src="/p/run/{{ run.id }}">{% include "_run_facts.html" %}</div>
 <details><summary class="muted">Command</summary><pre class="mono small">{{ run.argv|join(' ') }}</pre></details>
 <h2>Transcript</h2>
 <div id="transcript" data-run="{{ run.id }}"></div>

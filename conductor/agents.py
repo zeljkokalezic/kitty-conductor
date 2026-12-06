@@ -22,7 +22,11 @@ SYSTEM_NOTE = (
     "No human is watching this session and nobody can answer questions. Work only inside the current "
     "workspace. Do NOT run spec-kitty commands that change lanes or status (move-task, transition, "
     "status emit, mark-status): the orchestrator records the outcome from the tag you end your final "
-    "message with."
+    "message with. The mission's docs (spec, plan, contracts, review feedback) are readable but read-only. "
+    "For scratch files and experiments use the scratch directory named at the end of the prompt, written "
+    "as a literal path (commands that write through $VARIABLES are refused); you cannot cd to /tmp or other "
+    "directories outside the workspace. Prefer simple commands: each part of a compound command (;, &&, |) "
+    "must be on the allowlist."
 )
 
 IMPLEMENT_PROMPT = """\
@@ -59,6 +63,7 @@ Mission context: `{mission_dir}/spec.md`, `{mission_dir}/plan.md`.
 ## Work package being reviewed
 {wp_body}
 
+{prior}
 ## Rules
 - Do not edit, create or commit files. You only read, run tests, and judge.
 - Check every subtask and acceptance criterion of the work package, run the relevant tests, and look for
@@ -67,6 +72,13 @@ Mission context: `{mission_dir}/spec.md`, `{mission_dir}/plan.md`.
   `<verdict>approved</verdict>` or `<verdict>changes_requested</verdict>`
   followed by `<feedback>...</feedback>` containing markdown the implementer can act on
   (for approvals, a short summary of what you verified).
+"""
+
+PRIOR_REVIEW = """
+## Previous review (cycle {cycle}): verify every point below is now fixed
+Source: `{path}`
+
+{feedback}
 """
 
 NUDGE_PROMPT = (
@@ -102,6 +114,14 @@ class Launch:
     argv: list[str]
     stdin: str
     cwd: Path
+    env: dict[str, str] | None = None
+
+
+@dataclass
+class Sandbox:
+    """What a run may touch besides its worktree."""
+    read_only: list[Path]     # e.g. the mission's kitty-specs dir: readable, Edit/Write denied
+    scratch: Path             # per-run $TMPDIR, read/write
 
 
 class ClaudeAdapter:
@@ -109,26 +129,50 @@ class ClaudeAdapter:
         self.cfg = cfg
         self.perms = perms
 
-    def _common(self, role: str) -> list[str]:
+    def _common(self, role: str, sb: Sandbox | None) -> list[str]:
         args = ["--output-format", "stream-json", "--verbose",
                 "--permission-mode", self.perms.permission_mode,
                 "--append-system-prompt", SYSTEM_NOTE]
         if self.cfg.model:
             args += ["--model", self.cfg.model]
         args += self.cfg.extra_args
-        tools = self.perms.review_allowed_tools if role == "review" else self.perms.allowed_tools
+        deny: list[str] = []
+        if sb:
+            for d in [*sb.read_only, sb.scratch]:
+                args += ["--add-dir", str(d)]
+            for d in sb.read_only:  # "//" = absolute path in Claude Code permission rules
+                deny += [f"Edit(/{d}/**)", f"Write(/{d}/**)", f"NotebookEdit(/{d}/**)"]
         if role == "review":
-            args += ["--disallowedTools", "Edit", "Write", "NotebookEdit"]
+            deny += ["Edit", "Write", "NotebookEdit"]
+        tools = self.perms.review_allowed_tools if role == "review" else self.perms.allowed_tools
+        if deny:
+            args += ["--disallowedTools", *deny]
         if tools:
-            # Variadic flag goes last; the prompt is sent on stdin so nothing gets swallowed.
+            # Variadic flags go last; the prompt is sent on stdin so nothing gets swallowed.
             args += ["--allowedTools", *tools]
         return args
 
-    def start(self, role: str, prompt: str, cwd: Path, session_id: str) -> Launch:
-        return Launch([self.cfg.binary, "-p", "--session-id", session_id, *self._common(role)], prompt, cwd)
+    @staticmethod
+    def _env(sb: Sandbox | None) -> dict[str, str] | None:
+        if not sb:
+            return None
+        sb.scratch.mkdir(parents=True, exist_ok=True)
+        return {"TMPDIR": str(sb.scratch), "TMP": str(sb.scratch), "TEMP": str(sb.scratch)}
 
-    def resume(self, role: str, prompt: str, cwd: Path, session_id: str) -> Launch:
-        return Launch([self.cfg.binary, "-p", "--resume", session_id, *self._common(role)], prompt, cwd)
+    @staticmethod
+    def _footer(prompt: str, sb: Sandbox | None) -> str:
+        if not sb:
+            return prompt
+        return (f"{prompt}\n\n---\nScratch directory for this run (read/write; use this literal path, not /tmp "
+                f"or $TMPDIR): {sb.scratch}\n")
+
+    def start(self, role: str, prompt: str, cwd: Path, session_id: str, sb: Sandbox | None = None) -> Launch:
+        return Launch([self.cfg.binary, "-p", "--session-id", session_id, *self._common(role, sb)],
+                      self._footer(prompt, sb), cwd, self._env(sb))
+
+    def resume(self, role: str, prompt: str, cwd: Path, session_id: str, sb: Sandbox | None = None) -> Launch:
+        return Launch([self.cfg.binary, "-p", "--resume", session_id, *self._common(role, sb)],
+                      self._footer(prompt, sb), cwd, self._env(sb))
 
 
 def parse_result(log_path: Path) -> dict:

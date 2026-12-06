@@ -14,11 +14,8 @@
       <a href="/">Overview</a>
       <a href="/settings">Settings</a>
     </nav>
-    <div class="health">
-      {% for name, h in health.items() %}
-        <span class="pill {{ 'ok' if h.ok else 'bad' }}" title="{{ h.detail }}">{{ name }} · {{ h.detail }}</span>
-      {% endfor %}
-    </div>
+    <div class="health" data-src="/p/health">{% include "_health.html" %}</div>
+    <span id="live" class="live off" title="Live updates">connecting…</span>
   </header>
   <main>{% block main %}{% endblock %}</main>
   <div id="toast" hidden></div>

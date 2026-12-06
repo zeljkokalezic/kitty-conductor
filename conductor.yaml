@@ -23,12 +23,22 @@ limits:
 
 permissions:                  # no bypass flags: acceptEdits + explicit allowlists
   permission_mode: acceptEdits
+  # Each part of a compound command (; && |) must match an entry, so common read-only helpers are listed.
   allowed_tools: [Read, Edit, Write, Glob, Grep, TodoWrite,
                   "Bash(git *)", "Bash(npm *)", "Bash(npx *)", "Bash(node *)",
-                  "Bash(ls *)", "Bash(cat *)", "Bash(spec-kitty agent tasks status *)"]
+                  "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
+                  "Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)",
+                  "Bash(diff *)", "Bash(jq *)", "Bash(echo *)", "Bash(printf *)", "Bash(pwd)", "Bash(test *)",
+                  "Bash(true)", "Bash(sed *)", "Bash(awk *)", "Bash(mkdir *)", "Bash(cp *)", "Bash(mv *)",
+                  "Bash(cd *)", "Bash(spec-kitty agent tasks status *)"]
   review_allowed_tools: [Read, Glob, Grep,
                          "Bash(git log *)", "Bash(git diff *)", "Bash(git show *)", "Bash(git status *)",
-                         "Bash(npm test *)", "Bash(npm run *)", "Bash(npx *)", "Bash(node *)", "Bash(ls *)"]
+                         "Bash(git rev-parse *)", "Bash(git ls-files *)", "Bash(git blame *)",
+                         "Bash(npm test *)", "Bash(npm run *)", "Bash(npx *)", "Bash(node *)",
+                         "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
+                         "Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(sort *)", "Bash(uniq *)",
+                         "Bash(cut *)", "Bash(diff *)", "Bash(jq *)", "Bash(echo *)", "Bash(printf *)",
+                         "Bash(pwd)", "Bash(test *)", "Bash(true)", "Bash(sed -n *)", "Bash(awk *)", "Bash(cd *)"]
 
 policy:                       # recorded by spec-kitty on every transition (orchestrator-api --policy)
   orchestrator_id: kitty-conductor

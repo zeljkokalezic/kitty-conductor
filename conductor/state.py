@@ -159,6 +159,11 @@ class State:
         r = self.runs(project=project, mission=mission, wp=wp, limit=1)
         return r[0] if r else None
 
+    def current_run(self, project: str, mission: str, wp: str) -> Run | None:
+        """The run that decides what happens next: an active run if there is one, else the newest."""
+        active = self.runs(project=project, mission=mission, wp=wp, active=True, limit=1)
+        return active[0] if active else self.latest_run(project, mission, wp)
+
     def nudges_since_primary(self, project: str, mission: str, wp: str) -> int:
         n = 0
         for r in self.runs(project=project, mission=mission, wp=wp, limit=50):

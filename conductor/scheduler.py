@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import health
-from .agents import IMPLEMENT_PROMPT, NUDGE_PROMPT, REVIEW_PROMPT, REWORK_FEEDBACK, ClaudeAdapter
+from .agents import (IMPLEMENT_PROMPT, NUDGE_PROMPT, PRIOR_REVIEW, REVIEW_PROMPT, REWORK_FEEDBACK,
+                     ClaudeAdapter, Sandbox)
 from .config import Config
 from .kitty import Kitty, KittyError
 from .runner import Runner
@@ -30,6 +31,14 @@ DONE_LANES = {"approved", "done", "canceled"}
 NEEDS_HUMAN = "needs_human"
 TAGS = {"implement": "<status>done</status> or <status>blocked</status><reason>…</reason>",
         "review": "<verdict>approved|changes_requested</verdict><feedback>…</feedback>"}
+
+
+def _one_line(text: str | None, limit: int = 900) -> str:
+    """Activity Log entries are single markdown list lines: drop tags, collapse whitespace, trim."""
+    import re
+    t = re.sub(r"</?(status|reason|verdict|feedback)>", " ", text or "")
+    t = " ".join(t.split())
+    return t if len(t) <= limit else t[: limit - 1] + "…"
 
 
 @dataclass
@@ -181,6 +190,10 @@ class Scheduler:
     def adapter(self, agent: str) -> ClaudeAdapter:
         return ClaudeAdapter(self.cfg.agents[agent], self.cfg.permissions)
 
+    def sandbox(self, project: str, mission: str, run_id: int) -> Sandbox:
+        return Sandbox(read_only=[self.kitty.mission_dir(self.project_path(project), mission)],
+                       scratch=self.cfg.data_dir / "scratch" / str(run_id))
+
     def policy(self, agent: str) -> dict:
         return self.cfg.policy.for_agent(agent)
 
@@ -292,7 +305,7 @@ class Scheduler:
         snap = await self.snapshot(project, mission)
         if snap.error:
             return
-        latest = {w.wp_id: self.state.latest_run(project, mission, w.wp_id) for w in snap.wps}
+        latest = {w.wp_id: self.state.current_run(project, mission, w.wp_id) for w in snap.wps}
         nudges = {w.wp_id: self.state.nudges_since_primary(project, mission, w.wp_id) for w in snap.wps}
         active = self.state.runs(active=True)
         capacity = {a: c.max_parallel - sum(1 for r in active if r.agent == a) for a, c in self.cfg.agents.items()}
@@ -325,6 +338,15 @@ class Scheduler:
             await self.nudge(project, mission, act.wp, act.run_id, act.reason)
         self.invalidate(project, mission)
 
+    # ---- activity log --------------------------------------------------------
+    async def history(self, project: str, mission: str, wp: str, agent: str, note: str) -> None:
+        """Best effort: a failed Activity Log write is logged, never blocks the loop."""
+        try:
+            await self._kitty(self.kitty.add_history, self.project_path(project), mission, wp, agent, note)
+        except (KittyError, OSError) as e:
+            self.state.log(f"could not write Activity Log: {getattr(e, 'message', e)}"[:300], level="warn",
+                           project=project, mission=mission, wp=wp)
+
     # ---- outcomes ------------------------------------------------------------
     def flag(self, project: str, mission: str, wp: str, reason: str) -> None:
         self.state.set_flag(project, mission, wp, NEEDS_HUMAN, reason)
@@ -338,16 +360,24 @@ class Scheduler:
             self.flag(project, mission, wp, f"could not block ({e.code}): {reason}")
             return
         self.flag(project, mission, wp, f"moved to blocked: {reason}")
+        await self.history(project, mission, wp, ACTOR, f"Kitty Conductor moved {wp} to blocked: {reason}")
 
-    async def unblock(self, project: str, mission: str, wp: str) -> None:
-        await self._kitty(self.kitty.transition, self.project_path(project), mission, wp,
-                          "planned", ACTOR, "Kitty Conductor: unblocked from dashboard")
+    async def unblock(self, project: str, mission: str, wp: str, agent: str) -> int | None:
+        """blocked -> in_progress, fresh review budget, and a new implementer session with the latest feedback.
+        spec-kitty only allows blocked -> in_progress | canceled."""
+        await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, agent,
+                          self.policy(agent), "Kitty Conductor: unblocked from dashboard")
         self.state.clear_flag(project, mission, wp)
         # Give the WP a fresh review-cycle budget, otherwise autopilot would re-block it at once.
         cycles = self.kitty.review_cycles(self.project_path(project), mission).get(wp, 0)
         self.state.forgive(project, mission, wp, cycles)
-        self.state.log("unblocked → planned", project=project, mission=mission, wp=wp)
+        self.state.log(f"unblocked → in_progress, handed to {agent}", project=project, mission=mission, wp=wp)
+        await self.history(project, mission, wp, ACTOR, f"Unblocked from the Kitty Conductor dashboard: moved to "
+                                                        f"in_progress with a fresh review budget, handed to {agent}.")
         self.invalidate(project, mission)
+        review = next((r for r in self.state.runs(project=project, mission=mission, wp=wp, limit=50)
+                       if r.role == "review" and r.result.get("verdict") == "changes_requested"), None)
+        return await self.rework(project, mission, wp, agent, review.id if review else None)
 
     async def submit(self, project: str, mission: str, wp: str, run_id: int) -> None:
         """Implementer said done: in_progress -> for_review (spec-kitty's commit gate applies)."""
@@ -364,6 +394,9 @@ class Scheduler:
                                  f"spec-kitty refused to move {wp} to for_review: {e.code}: {e.message[:1500]}")
             return
         self.state.log(f"→ for_review (implemented by {run.agent})", project=project, mission=mission, wp=wp)
+        await self.history(project, mission, wp, run.agent,
+                           f"Kitty Conductor run #{run.id} ({run.kind}): implementation done, moved to for_review. "
+                           f"{_one_line(run.summary)}")
 
     async def verdict(self, project: str, mission: str, wp: str, run_id: int) -> None:
         """Reviewer gave a verdict: record it with --review-result-json."""
@@ -381,6 +414,9 @@ class Scheduler:
         except KittyError as e:
             self.flag(project, mission, wp, f"could not record verdict {out['verdict']} ({e.code}): {e.message[:300]}")
             return
+        await self.history(project, mission, wp, run.agent,
+                           f"Review cycle {cycle} by {run.agent} (Kitty Conductor run #{run.id}): "
+                           f"{out['verdict'].replace('_', ' ')}. Feedback: {fb}. {_one_line(out.get('feedback'), 600)}")
         self.state.log(f"review verdict: {out['verdict']} by {run.agent}",
                        level="info" if out["verdict"] == "approved" else "warn",
                        project=project, mission=mission, wp=wp)
@@ -400,12 +436,42 @@ class Scheduler:
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=role, kind=kind,
                                     parent_id=parent_id, agent=agent, session_id=sid, workspace=str(workspace),
                                     prompt_file=meta.get("prompt_path"), meta=meta)
-        ok = self._launch(run_id, self.adapter(agent).start(role, prompt, workspace, sid))
+        ok = self._launch(run_id, self.adapter(agent).start(role, prompt, workspace, sid,
+                                                            self.sandbox(project, mission, run_id)))
         self.state.log(f"{kind} → {agent} (run #{run_id})" if ok else f"{kind} → {agent}: failed to start",
                        level="info" if ok else "error", project=project, mission=mission, wp=wp)
         return run_id
 
+    def prior_feedback(self, project: str, mission: str, wp: str) -> tuple[int, Path, str] | None:
+        """Newest review feedback for a WP, from spec-kitty's own review-cycle artifacts
+        (tasks/WPxx-*/review-cycle-N.md, written by reviews done outside the conductor) or ours."""
+        tasks = self.kitty.mission_dir(self.project_path(project), mission) / "tasks"
+        cands = list(tasks.glob(f"{wp}-*/review-cycle-*.md"))
+        cands += list((self.reviews_dir / project / mission).glob(f"{wp}-cycle-*.md"))
+        if not cands:
+            return None
+        newest = max(cands, key=lambda f: f.stat().st_mtime)
+        try:
+            cycle = int(newest.stem.rsplit("-", 1)[-1])
+        except ValueError:
+            cycle = 0
+        return cycle, newest, newest.read_text()[:20000]
+
+    def _feedback_section(self, project: str, mission: str, wp: str) -> str:
+        """Earlier rejections must reach the implementer even when they happened outside the conductor."""
+        snap = self.snapshots.get((project, mission))
+        w = next((x for x in snap.wps if x.wp_id == wp), None) if snap else None
+        fb = self.prior_feedback(project, mission, wp)
+        if not fb or not (w and w.cycles):
+            return ""
+        cycle, path, text = fb
+        if "approved" in text[:400].lower() and "changes" not in text[:400].lower():
+            return ""
+        return REWORK_FEEDBACK.format(cycle=cycle, feedback=f"Source: `{path}`\n\n{text}")
+
     def _implement_prompt(self, mission: str, wp: str, project: str, info: dict, feedback: str = "") -> str:
+        if not feedback:
+            feedback = self._feedback_section(project, mission, wp)
         return IMPLEMENT_PROMPT.format(
             wp=wp, mission=mission, workspace=info["workspace_path"], branch=info.get("lane_branch") or "current",
             mission_dir=self.kitty.mission_dir(self.project_path(project), mission),
@@ -429,9 +495,11 @@ class Scheduler:
             self.flag(project, mission, wp, f"cannot resolve workspace for rework: {e.message[:300]}")
             return None
         review = self.state.run(review_run_id) if review_run_id else None
-        cycle = review.info.get("cycle", 1) if review else "?"
-        feedback = REWORK_FEEDBACK.format(cycle=cycle, feedback=(review.result.get("feedback") if review else "")
-                                          or "(the reviewer gave no details)")
+        if review:
+            feedback = REWORK_FEEDBACK.format(cycle=review.info.get("cycle", "?"),
+                                              feedback=review.result.get("feedback") or "(the reviewer gave no details)")
+        else:  # rejected outside the conductor: use spec-kitty's review-cycle artifact
+            feedback = self._feedback_section(project, mission, wp)
         return self._start_run(project, mission, wp, "implement", "rework", agent, Path(info["workspace_path"]),
                                self._implement_prompt(mission, wp, project, info, feedback), info,
                                parent_id=review_run_id)
@@ -445,8 +513,16 @@ class Scheduler:
             return None
         note = ("\n## Note\nSomeone else started this work package. Inspect `git status` and `git log` first and "
                 "continue from where they left off.\n")
+        note = self._feedback_section(project, mission, wp) + note
         return self._start_run(project, mission, wp, "implement", "adopt", agent, Path(info["workspace_path"]),
                                self._implement_prompt(mission, wp, project, info, note), info)
+
+    def _prior_review_section(self, project: str, mission: str, wp: str, w: WPInfo | None) -> str:
+        fb = self.prior_feedback(project, mission, wp)
+        if not fb or not (w and w.cycles):
+            return ""
+        cycle, path, text = fb
+        return PRIOR_REVIEW.format(cycle=cycle, path=path, feedback=text)
 
     async def review(self, project: str, mission: str, wp: str, agent: str) -> int | None:
         path = self.project_path(project)
@@ -463,7 +539,7 @@ class Scheduler:
         prompt = REVIEW_PROMPT.format(
             wp=wp, mission=mission, workspace=info["workspace_path"], branch=info.get("lane_branch") or "current",
             base=info.get("lane_base_ref") or "main", mission_dir=self.kitty.mission_dir(path, mission),
-            wp_body=Path(info["prompt_path"]).read_text())
+            wp_body=Path(info["prompt_path"]).read_text(), prior=self._prior_review_section(project, mission, wp, w))
         return self._start_run(project, mission, wp, "review", "primary", agent, Path(info["workspace_path"]),
                                prompt, {**info, "review_ref": review_ref, "cycle": cycle})
 
@@ -479,7 +555,8 @@ class Scheduler:
         prompt = NUDGE_PROMPT.format(problem=problem or "your session ended without the required final tag.",
                                      tag=TAGS[parent.role])
         self._launch(run_id, self.adapter(parent.agent).resume(parent.role, prompt, Path(parent.workspace),
-                                                               parent.session_id))
+                                                               parent.session_id,
+                                                               self.sandbox(project, mission, run_id)))
         self.state.log(f"nudged {parent.agent} (run #{run_id}): {problem[:120]}",
                        project=project, mission=mission, wp=wp)
         return run_id

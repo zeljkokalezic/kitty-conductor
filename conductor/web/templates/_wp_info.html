@@ -1,0 +1,36 @@
+{% from "_wp_actions.html" import wp_actions with context %}
+{% set run = c.latest %}
+<div class="wp-status">
+  <div class="kv">
+    <span class="lane-pill lane-{{ w.lane }}">{{ w.lane.replace('_', ' ') }}</span>
+    {% if w.lane_id %}<span class="muted mono">{{ w.lane_id }}</span>{% endif %}
+    {% if w.lane == 'planned' %}<span class="badge {{ 'good' if w.ready }}">{{ 'ready' if w.ready else 'waiting on deps' }}</span>{% endif %}
+    {% if w.cycles %}<span class="badge warn">{{ w.cycles }} rejection{{ 's' if w.cycles > 1 }}{% if w.forgiven %} ({{ w.forgiven }} forgiven){% endif %}</span>{% endif %}
+    {% if c.external %}<span class="badge">external</span>{% endif %}
+    {% if run and run.active %}<span class="badge live-badge">{{ run.agent }} working</span>{% endif %}
+  </div>
+  {% if w.deps %}<div class="small muted">Depends on {{ w.deps|join(', ') }}</div>{% endif %}
+  {% if c.flag %}<div class="flag">⚑ {{ c.flag.reason }}</div>{% endif %}
+  <div class="wp-actions">{{ wp_actions(c) }}</div>
+</div>
+
+{% if detail.subtasks %}
+<h2>Subtasks</h2>
+<ul class="subtasks">
+  {% for t in detail.subtasks %}
+  <li class="{{ t.status }}"><span class="check">{{ '✓' if t.status == 'done' else '○' }}</span>
+    <span class="mono">{{ t.id }}</span> {{ t.desc|md }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% if reviews %}
+<h2>Reviews</h2>
+{% for r in reviews %}
+<details class="review" data-key="{{ r.name }}" {{ 'open' if loop.first }}>
+  <summary><span class="badge {{ 'good' if r.verdict == 'approved' else 'warn' }}">{{ r.verdict }}</span>
+    {{ r.name }} <span class="muted small">· {{ r.source }} · {{ r.at|ago }}</span></summary>
+  <article class="md">{{ r.body|md }}</article>
+</details>
+{% endfor %}
+{% endif %}

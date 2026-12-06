@@ -1,0 +1,64 @@
+# Kitty Conductor roadmap
+
+Proposals for the next iterations, ordered by how far each moves us toward a fully autonomous
+implementation process. Each comes from something seen while building or testing v0.1.
+
+**Suggested next iteration:** 3 + 2 + 5. They are cheap and make long unattended runs much more likely
+to finish without help. Item 1 is the largest step toward full autonomy and is worth its own iteration.
+
+## Tier 1: close the autonomy gaps
+
+1. **Design phase from a one-line brief.** Drive `specify → plan → tasks → finalize-tasks` through
+   `orchestrator-api specify|plan|tasks`. spec-kitty's decision points (`open-decision` /
+   `answer-decision`) appear as dashboard cards you answer with one click. This is the biggest
+   missing piece: today a person still writes each mission's spec and tasks.
+2. **Escalation instead of blocking.** After N rejections (for example 2), re-route the WP's
+   implementation from `claude-strata` to `claude` before moving it to `blocked`. Most blocks from a
+   local model are capability limits, not spec problems.
+3. **Conductor-run test gate before review.** When the implementer reports `<status>done</status>`,
+   the conductor runs the project's check command (configurable per project, for example
+   `npm run check`) in the worktree. A failure goes straight back to the implementer with the output,
+   at no reviewer cost and in seconds.
+4. **One-click accept and merge.** A "Ready to land" panel runs `orchestrator-api accept-mission` and
+   `spec-kitty merge --dry-run`, shows the result, and runs the real merge after you approve. Keep the
+   guide's rule: never reset, rebase or force-push `main` to clear `TARGET_BRANCH_NOT_SYNCHRONIZED`.
+
+## Tier 2: trust and visibility
+
+5. **Notifications** (desktop and/or phone push) when a WP needs a human, a mission is ready to
+   accept, or Strata unloads its model.
+6. **Review view.** The diff, the reviewer's feedback for each cycle, and the test output side by
+   side on the WP card, instead of digging through transcripts.
+7. **Safer Adopt.** Use spec-kitty's `shell_pid` and the time of the last event to detect a session
+   still active in a worktree, and disable Adopt while one is.
+8. **Per-agent stats:** first-pass approval rate, rework cycles, time per WP and cost (claude only).
+   Shows which kinds of WP claude-strata handles well and where routing should change.
+
+## Tier 3: robustness and reach
+
+9. **Restart recovery.** Re-attach to agent sessions still running from before a conductor restart
+   (by pid and session id) instead of marking them `lost`.
+10. **spec-kitty governance records.** Pass the WP's `agent_profile` (`--profile`) and record runs as
+    spec-kitty invocations (`kitty-ops/`), so the audit trail also lives inside spec-kitty.
+11. **Second reviewer family.** Add a Codex or Gemini adapter. The collaboration guides pair
+    implementers and reviewers from different model families; today both run on Claude Code.
+12. **Run as a service.** A systemd user service, multi-project setup, and a token on the dashboard
+    if it is ever exposed beyond localhost.
+
+## Upstream
+
+- **File a spec-kitty issue.** `docs/guides/how-to/collaboration/build-custom-orchestrator.md` passes
+  `--subtasks-complete` on the `for_review` transition. In 3.2.7 the flag is overwritten by completion
+  inferred from `mark-status` events (`coordination/status_transition.py`), so following the guide
+  alone leaves every WP stuck in `in_progress`.
+
+## Done
+
+- **v0.1** (2026-12-06):
+  - the WP loop on orchestrator-api: implement, review, rework, block, nudge and adopt;
+  - a dashboard with per-mission autopilot;
+  - end-to-end test on a scratch mission.
+- **v0.1.1:**
+  - live updates on every page, including the health pills and run details;
+  - a live/reconnecting indicator;
+  - a polling fallback and a refresh when the tab becomes visible again.

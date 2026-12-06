@@ -12,6 +12,8 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup
+from markdown_it import MarkdownIt
 
 from .. import config as config_mod
 from ..agents import render_event
@@ -21,6 +23,7 @@ from ..scheduler import Scheduler
 from ..state import State
 
 HERE = Path(__file__).parent
+_MD = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table")  # raw HTML off: repo text is data
 COLUMNS = [
     ("planned", ("planned",)),
     ("in progress", ("claimed", "in_progress")),
@@ -69,6 +72,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     tpl.env.filters["ago"] = _ago
     tpl.env.filters["dur"] = _dur
     tpl.env.globals["columns"] = COLUMNS
+    tpl.env.filters["md"] = lambda text: Markup(_MD.render(text or ""))
 
     def ctx(request: Request, **kw) -> dict:
         return {"request": request, "cfg": sched.cfg, "health": sched.health, **kw}
@@ -85,6 +89,36 @@ def create_app(cfg_path: Path) -> FastAPI:
         except KeyError:
             raise HTTPException(404, f"unknown project {project}")
 
+    def card(project: str, mission: str, w, flags: dict, limit: int = 10) -> dict:
+        runs = state.runs(project=project, mission=mission, wp=w.wp_id, limit=limit)
+        latest = state.current_run(project, mission, w.wp_id)
+        external = ((w.lane in ("claimed", "in_progress") and latest is None)
+                    or (w.lane == "in_review" and (latest is None or latest.role != "review")))
+        return {"w": w, "runs": runs, "latest": latest, "flag": flags.get(w.wp_id), "external": external}
+
+    async def wp_or_404(project: str, mission: str, wp: str):
+        _check(project)
+        snap = await sched.snapshot(project, mission)
+        w = next((x for x in snap.wps if x.wp_id == wp), None)
+        if w is None:
+            raise HTTPException(404, f"{wp} not found in {mission}")
+        return w
+
+    def reviews(project: str, mission: str, wp: str) -> list[dict]:
+        """Every review cycle's feedback for a WP: spec-kitty's artifacts and the conductor's, newest first."""
+        tasks = sched.kitty.mission_dir(sched.project_path(project), mission) / "tasks"
+        files = list(tasks.glob(f"{wp}-*/review-cycle-*.md"))
+        files += list((sched.reviews_dir / project / mission).glob(f"{wp}-cycle-*.md"))
+        out = []
+        for f in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True):
+            text = f.read_text(errors="replace")
+            body = text.split("---", 2)[2] if text.startswith("---") else text
+            head = body[:600].lower()
+            verdict = "approved" if ("approved" in head and "changes" not in head) else "changes requested"
+            out.append({"name": f.stem, "path": f, "at": f.stat().st_mtime, "body": body, "verdict": verdict,
+                        "source": "conductor" if sched.reviews_dir in f.parents else "spec-kitty"})
+        return out
+
     # ---- pages ---------------------------------------------------------------
     @app.get("/", response_class=HTMLResponse)
     async def overview(request: Request):
@@ -94,6 +128,37 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def board(request: Request, project: str, mission: str):
         _check(project)
         return tpl.TemplateResponse(request, "board.html", ctx(request, project=project, mission=mission))
+
+    @app.get("/m/{project}/{mission}/wp/{wp}", response_class=HTMLResponse)
+    async def wp_page(request: Request, project: str, mission: str, wp: str, run: int | None = None):
+        await wp_or_404(project, mission, wp)
+        detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
+        runs = state.runs(project=project, mission=mission, wp=wp, limit=1)
+        selected = run or (runs[0].id if runs else None)
+        return tpl.TemplateResponse(request, "wp.html", ctx(
+            request, project=project, mission=mission, wp=wp, detail=detail, selected=selected,
+            follow=run is None))
+
+    @app.get("/p/wp/{project}/{mission}/{wp}/runs", response_class=HTMLResponse)
+    async def p_wp_runs(request: Request, project: str, mission: str, wp: str, selected: int | None = None):
+        runs = state.runs(project=project, mission=mission, wp=wp, limit=50)
+        return tpl.TemplateResponse(request, "_wp_runs.html", ctx(
+            request, project=project, mission=mission, wp=wp, runs=runs, selected=selected))
+
+    @app.get("/p/wp/{project}/{mission}/{wp}/info", response_class=HTMLResponse)
+    async def p_wp_info(request: Request, project: str, mission: str, wp: str):
+        w = await wp_or_404(project, mission, wp)
+        detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
+        return tpl.TemplateResponse(request, "_wp_info.html", ctx(
+            request, project=project, mission=mission, c=card(project, mission, w, state.flags(project, mission)),
+            w=w, detail=detail, reviews=reviews(project, mission, wp)))
+
+    @app.get("/p/wp/{project}/{mission}/{wp}/body", response_class=HTMLResponse)
+    async def p_wp_body(request: Request, project: str, mission: str, wp: str):
+        """The WP file itself (spec + Activity Log). Live so new Activity Log lines appear without a reload."""
+        await wp_or_404(project, mission, wp)
+        detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
+        return tpl.TemplateResponse(request, "_wp_body.html", ctx(request, detail=detail))
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
     async def run_page(request: Request, run_id: int):
@@ -152,18 +217,22 @@ def create_app(cfg_path: Path) -> FastAPI:
         snap = await sched.snapshot(project, mission)
         flags = state.flags(project, mission)
         enabled, ap_state = state.autopilot(project, mission)
-        cards = {}
-        for w in snap.wps:
-            runs = state.runs(project=project, mission=mission, wp=w.wp_id, limit=10)
-            latest = runs[0] if runs else None
-            external = ((w.lane in ("claimed", "in_progress") and latest is None)
-                        or (w.lane == "in_review" and (latest is None or latest.role != "review")))
-            cards[w.wp_id] = {"w": w, "runs": runs, "latest": latest, "flag": flags.get(w.wp_id),
-                              "external": external}
+        cards = {w.wp_id: card(project, mission, w, flags) for w in snap.wps}
         return tpl.TemplateResponse(request, "_board.html", ctx(
             request, project=project, mission=mission, snap=snap, cards=cards, autopilot=enabled,
             ap_state=ap_state, events=state.events(30, project, mission),
             project_path=sched.project_path(project)))
+
+    @app.get("/p/health", response_class=HTMLResponse)
+    async def p_health(request: Request):
+        return tpl.TemplateResponse(request, "_health.html", ctx(request))
+
+    @app.get("/p/run/{run_id}", response_class=HTMLResponse)
+    async def p_run(request: Request, run_id: int):
+        run = state.run(run_id)
+        if not run:
+            raise HTTPException(404)
+        return tpl.TemplateResponse(request, "_run_facts.html", ctx(request, run=run))
 
     # ---- live updates --------------------------------------------------------
     @app.get("/sse/ticks")
@@ -244,6 +313,7 @@ def create_app(cfg_path: Path) -> FastAPI:
         _check(project)
         if agent not in sched.cfg.agents:
             return fail("unknown agent")
+        state.clear_flag(project, mission, wp)
         return await _guard(sched.adopt(project, mission, wp, agent))
 
     @app.post("/api/retry")
@@ -274,9 +344,13 @@ def create_app(cfg_path: Path) -> FastAPI:
         return ok()
 
     @app.post("/api/unblock")
-    async def api_unblock(project: str = Form(...), mission: str = Form(...), wp: str = Form(...)):
+    async def api_unblock(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
+                          agent: str = Form(None)):
         _check(project)
-        return await _guard(sched.unblock(project, mission, wp))
+        agent = agent or sched.cfg.routing.implement
+        if agent not in sched.cfg.agents:
+            return fail("unknown agent")
+        return await _guard(sched.unblock(project, mission, wp, agent))
 
     @app.post("/api/refresh")
     async def api_refresh():

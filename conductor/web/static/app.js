@@ -1,19 +1,65 @@
 // Kitty Conductor: tiny client. Partials refresh on SSE ticks; forms post via fetch.
 
+let refreshing = false, again = false;
+
 async function refresh() {
-  for (const el of document.querySelectorAll("[data-src]")) {
-    // Don't yank a dropdown or details element out from under the user.
-    if (el.contains(document.activeElement) && document.activeElement.tagName === "SELECT") continue;
-    const open = [...el.querySelectorAll("details[open]")].map((d) => d.closest(".card")?.querySelector("b")?.textContent);
-    try {
-      const r = await fetch(el.dataset.src);
-      if (!r.ok) continue;
-      el.innerHTML = await r.text();
-      for (const d of el.querySelectorAll("details")) {
-        if (open.includes(d.closest(".card")?.querySelector("b")?.textContent)) d.open = true;
-      }
-    } catch (_) { /* server restarting */ }
+  if (refreshing) { again = true; return; }  // coalesce ticks that arrive mid-refresh
+  refreshing = true;
+  try {
+    for (const el of document.querySelectorAll("[data-src]")) {
+      // Don't yank a dropdown out from under the user.
+      if (el.contains(document.activeElement) && document.activeElement.tagName === "SELECT") continue;
+      // remember which <details> the user opened or closed, keyed by data-key or the card's WP id
+      const keyOf = (d) => d.dataset.key || d.closest(".card")?.querySelector("b")?.textContent || null;
+      const open = new Set(), closed = new Set();
+      el.querySelectorAll("details").forEach((d) => { const k = keyOf(d); if (k) (d.open ? open : closed).add(k); });
+      try {
+        const r = await fetch(el.dataset.src, { cache: "no-store" });
+        if (!r.ok) continue;
+        const html = await r.text();
+        if (html === el._last) continue;  // unchanged: skip the DOM swap
+        el._last = html;
+        el.innerHTML = html;
+        for (const d of el.querySelectorAll("details")) {
+          const k = keyOf(d);
+          if (open.has(k)) d.open = true; else if (closed.has(k)) d.open = false;
+        }
+        el.dispatchEvent(new CustomEvent("refreshed", { bubbles: true }));
+      } catch (_) { /* server restarting */ }
+    }
+    lastRefresh = Date.now();
+  } finally {
+    refreshing = false;
+    if (again) { again = false; refresh(); }
   }
+}
+
+// ---- live indicator + SSE with polling fallback ----------------------------------
+let lastTick = 0, lastRefresh = 0, connected = false;
+const live = document.getElementById("live");
+
+function paintLive() {
+  if (!live) return;
+  const ago = lastRefresh ? Math.round((Date.now() - lastRefresh) / 1000) : null;
+  live.className = "live " + (connected ? "on" : "off");
+  live.textContent = connected ? (ago === null ? "live" : `live · ${ago}s`) : "reconnecting…";
+}
+
+function connect() {
+  const es = new EventSource("/sse/ticks");
+  es.onopen = () => { connected = true; paintLive(); refresh(); };
+  es.onmessage = () => { lastTick = Date.now(); connected = true; refresh(); };
+  es.onerror = () => { connected = false; paintLive(); };  // EventSource retries on its own
+}
+
+if (document.querySelector("[data-src]")) {
+  connect();
+  setInterval(() => {
+    paintLive();
+    // Fallback: if no tick for 20s (stream stuck, proxy, sleep/resume), poll anyway.
+    if (Date.now() - lastTick > 20000 && Date.now() - lastRefresh > 10000) refresh();
+  }, 1000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 }
 
 function toast(msg, bad = true) {
@@ -41,30 +87,64 @@ document.addEventListener("submit", async (e) => {
   refresh();
 });
 
-if (document.querySelector("[data-src]")) {
-  refresh();
-  const es = new EventSource("/sse/ticks");
-  es.onmessage = () => refresh();
-}
+// ---- run transcript (run page and WP detail page) -----------------------------
+let transcriptES = null;
 
-// ---- run transcript ----------------------------------------------------------
-const tr = document.getElementById("transcript");
-if (tr) {
+function startTranscript(runId) {
+  const tr = document.getElementById("transcript");
+  if (!tr || !runId) return;
+  if (transcriptES) transcriptES.close();
+  tr.innerHTML = "";
+  tr.dataset.run = runId;
+  const scroller = tr.closest(".wp-pane") || null;  // detail page scrolls the pane, run page the window
   const add = (item) => {
     if (item.kind === "multi") return item.items.forEach(add);
     const div = document.createElement("div");
     div.className = "ev " + item.kind;
     div.textContent = item.text;
-    const stick = window.innerHeight + window.scrollY >= document.body.scrollHeight - 40;
+    const stick = scroller
+      ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40
+      : window.innerHeight + window.scrollY >= document.body.scrollHeight - 40;
     tr.appendChild(div);
-    if (stick) window.scrollTo(0, document.body.scrollHeight);
+    if (stick) scroller ? (scroller.scrollTop = scroller.scrollHeight) : window.scrollTo(0, document.body.scrollHeight);
   };
-  const es = new EventSource(`/sse/runs/${tr.dataset.run}`);
+  const es = new EventSource(`/sse/runs/${runId}`);
+  transcriptES = es;
   es.onmessage = (m) => add(JSON.parse(m.data));
-  es.addEventListener("end", (m) => {
-    const d = JSON.parse(m.data);
-    const s = document.getElementById("run-status");
-    if (s) { s.textContent = d.status; s.className = "status " + d.status; }
+  es.addEventListener("end", () => {
+    document.getElementById("stop-run")?.remove();
     es.close();
+    refresh();
   });
 }
+
+const tr0 = document.getElementById("transcript");
+if (tr0?.dataset.run) startTranscript(tr0.dataset.run);
+
+// WP detail page: follow the newest run as the conductor starts new ones (nudges, rework, review).
+document.addEventListener("refreshed", (e) => {
+  const tabs = e.target.querySelector?.(".run-tabs");
+  const follow = document.getElementById("follow");
+  if (!tabs || !follow?.checked) return;
+  const newest = tabs.dataset.newest;
+  const tr = document.getElementById("transcript");
+  if (newest && tr && tr.dataset.run !== newest) {
+    document.querySelector(".wp-left .empty")?.remove();
+    const holder = document.getElementById("wp-runs");
+    holder.dataset.src = holder.dataset.src.replace(/selected=[^&]*/, `selected=${newest}`);
+    startTranscript(newest);
+    refresh();
+  }
+});
+
+document.getElementById("follow")?.addEventListener("change", (e) => {
+  if (e.target.checked) history.replaceState(null, "", location.pathname);
+});
+
+// Clicking anywhere on a board card (outside its controls) opens the WP detail page.
+document.addEventListener("click", (e) => {
+  const card = e.target.closest?.(".card[data-href]");
+  if (!card || e.target.closest("a, form, button, select, input, details, summary")) return;
+  if (getSelection().toString()) return;  // let people select text on cards
+  location.href = card.dataset.href;
+});

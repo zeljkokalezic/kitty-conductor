@@ -1,0 +1,44 @@
+{% macro agent_select(role) %}
+  <select name="agent">
+    {% for name in cfg.agents %}
+      <option value="{{ name }}" {{ 'selected' if cfg.routing[role] == name }}>{{ name }}</option>
+    {% endfor %}
+  </select>
+{% endmacro %}
+{% macro hidden(wp) %}
+  <input type="hidden" name="project" value="{{ project }}">
+  <input type="hidden" name="mission" value="{{ mission }}">
+  <input type="hidden" name="wp" value="{{ wp }}">
+{% endmacro %}
+
+{% macro wp_actions(c) %}
+{% set w = c.w %}{% set run = c.latest %}
+        <div class="actions">
+  {% if run and run.active %}
+    <form data-api action="/api/runs/{{ run.id }}/stop" data-confirm="Stop run #{{ run.id }}?">
+      <button class="danger">Stop</button></form>
+  {% else %}
+    {% if w.lane == 'planned' and w.ready %}
+      <form data-api action="/api/dispatch">{{ hidden(w.wp_id) }}
+        <input type="hidden" name="role" value="implement">{{ agent_select('implement') }}
+        <button>Implement</button></form>
+    {% elif w.lane == 'for_review' %}
+      <form data-api action="/api/dispatch">{{ hidden(w.wp_id) }}
+        <input type="hidden" name="role" value="review">{{ agent_select('review') }}
+        <button>Review</button></form>
+    {% elif (c.external or c.flag) and w.lane in ('claimed', 'in_progress') %}
+      <form data-api action="/api/adopt" data-confirm="{{ 'Start a fresh session' if c.flag else 'Hand ' ~ w.wp_id ~ ' to an agent' }} in its existing workspace (with the latest review feedback)?">
+        {{ hidden(w.wp_id) }}{{ agent_select('implement') }}<button>{{ 'Restart fresh' if c.flag else 'Adopt' }}</button></form>
+    {% endif %}
+    {% if c.flag %}
+      {% if run %}<form data-api action="/api/retry">{{ hidden(w.wp_id) }}
+        <button title="Resume the agent's session with the problem above">Retry</button></form>{% endif %}
+      <form data-api action="/api/flags/clear">{{ hidden(w.wp_id) }}<button class="ghost">Dismiss</button></form>
+    {% endif %}
+    {% if w.lane == 'blocked' %}
+  <form data-api action="/api/unblock" data-confirm="Unblock {{ w.wp_id }}: move it to in_progress with a fresh review budget and start a new implementer session (with the latest review feedback)?">
+    {{ hidden(w.wp_id) }}{{ agent_select('implement') }}<button>Unblock &amp; implement</button></form>
+    {% endif %}
+  {% endif %}
+</div>
+{% endmacro %}

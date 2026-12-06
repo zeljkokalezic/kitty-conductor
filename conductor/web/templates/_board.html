@@ -1,16 +1,4 @@
-{% macro agent_select(role) %}
-  <select name="agent">
-    {% for name in cfg.agents %}
-      <option value="{{ name }}" {{ 'selected' if cfg.routing[role] == name }}>{{ name }}</option>
-    {% endfor %}
-  </select>
-{% endmacro %}
-{% macro hidden(wp) %}
-  <input type="hidden" name="project" value="{{ project }}">
-  <input type="hidden" name="mission" value="{{ mission }}">
-  <input type="hidden" name="wp" value="{{ wp }}">
-{% endmacro %}
-
+{% from "_wp_actions.html" import wp_actions with context %}
 <div class="mission-head">
   <div>
     <div class="muted">{{ project }}</div>
@@ -43,9 +31,9 @@ spec-kitty merge --mission {{ mission }}</pre>
     {% for w in snap.wps if w.lane in lanes %}
       {% set c = cards[w.wp_id] %}
       {% set run = c.latest %}
-      <div class="card {{ 'flagged' if c.flag }} {{ 'live' if run and run.active }}">
+      <div class="card {{ 'flagged' if c.flag }} {{ 'live' if run and run.active }}" data-href="/m/{{ project }}/{{ mission }}/wp/{{ w.wp_id }}">
         <div class="card-top">
-          <b>{{ w.wp_id }}</b>
+          <a href="/m/{{ project }}/{{ mission }}/wp/{{ w.wp_id }}"><b>{{ w.wp_id }}</b></a>
           {% if w.lane not in lanes[:1] %}<span class="lane">{{ w.lane }}</span>{% endif %}
           {% if w.lane_id %}<span class="muted mono">{{ w.lane_id }}</span>{% endif %}
         </div>
@@ -66,36 +54,9 @@ spec-kitty merge --mission {{ mission }}</pre>
             <span class="muted">{{ run.duration|dur }}</span>
           </div>
         {% endif %}
-        <div class="actions">
-          {% if run and run.active %}
-            <form data-api action="/api/runs/{{ run.id }}/stop" data-confirm="Stop run #{{ run.id }}?">
-              <button class="danger">Stop</button></form>
-          {% else %}
-            {% if w.lane == 'planned' and w.ready %}
-              <form data-api action="/api/dispatch">{{ hidden(w.wp_id) }}
-                <input type="hidden" name="role" value="implement">{{ agent_select('implement') }}
-                <button>Implement</button></form>
-            {% elif w.lane == 'for_review' %}
-              <form data-api action="/api/dispatch">{{ hidden(w.wp_id) }}
-                <input type="hidden" name="role" value="review">{{ agent_select('review') }}
-                <button>Review</button></form>
-            {% elif c.external and w.lane in ('claimed', 'in_progress') %}
-              <form data-api action="/api/adopt" data-confirm="Hand {{ w.wp_id }} to an agent in its existing workspace?">
-                {{ hidden(w.wp_id) }}{{ agent_select('implement') }}<button>Adopt</button></form>
-            {% endif %}
-            {% if c.flag %}
-              {% if run %}<form data-api action="/api/retry">{{ hidden(w.wp_id) }}
-                <button title="Resume the agent's session with the problem above">Retry</button></form>{% endif %}
-              <form data-api action="/api/flags/clear">{{ hidden(w.wp_id) }}<button class="ghost">Dismiss</button></form>
-            {% endif %}
-            {% if w.lane == 'blocked' %}
-              <form data-api action="/api/unblock" data-confirm="Move {{ w.wp_id }} back to planned with a fresh review budget?">
-                {{ hidden(w.wp_id) }}<button>Unblock</button></form>
-            {% endif %}
-          {% endif %}
-        </div>
+        {{ wp_actions(c) }}
         {% if c.runs|length > 1 %}
-          <details class="history"><summary>{{ c.runs|length }} runs</summary>
+          <details class="history" data-key="hist-{{ w.wp_id }}"><summary>{{ c.runs|length }} runs</summary>
             {% for r in c.runs %}<div><a href="/runs/{{ r.id }}">#{{ r.id }}</a> {{ r.kind if r.kind != 'primary' else r.role }} · {{ r.agent }} · {{ r.status }}{% set tag = r.result.get('status') or r.result.get('verdict') %}{% if tag %} · {{ tag }}{% endif %}</div>{% endfor %}
           </details>
         {% endif %}

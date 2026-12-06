@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -106,15 +107,44 @@ class Kitty:
                     pass
         return titles
 
-    def wp_subtasks(self, project: Path, mission: str, wp: str) -> list[str]:
-        """The WP's authored subtask roster (frontmatter `subtasks:`), which spec-kitty's for_review gate checks."""
+    def wp_file(self, project: Path, mission: str, wp: str) -> tuple[Path, dict, str] | None:
+        """(path, frontmatter, markdown body) of the WP's task file."""
         for f in (self.mission_dir(project, mission) / "tasks").glob(f"{wp}*.md"):
             text = f.read_text()
             if text.startswith("---"):
-                fm = yaml.safe_load(text.split("---", 2)[1]) or {}
+                _, fm_text, body = text.split("---", 2)
+                fm = yaml.safe_load(fm_text) or {}
                 if fm.get("work_package_id") == wp:
-                    return [str(t) for t in fm.get("subtasks") or []]
-        return []
+                    return f, fm, body.lstrip()
+        return None
+
+    def wp_subtasks(self, project: Path, mission: str, wp: str) -> list[str]:
+        """The WP's authored subtask roster (frontmatter `subtasks:`), which spec-kitty's for_review gate checks."""
+        found = self.wp_file(project, mission, wp)
+        return [str(t) for t in (found[1].get("subtasks") or [])] if found else []
+
+    def wp_detail(self, project: Path, mission: str, wp: str) -> dict:
+        """Everything the WP detail page shows on the task side. Read only."""
+        mdir = self.mission_dir(project, mission)
+        found = self.wp_file(project, mission, wp)
+        path, fm, body = found if found else (None, {}, "")
+        status: dict = {}
+        sj = mdir / "status.json"
+        if sj.exists():
+            try:
+                status = (json.loads(sj.read_text()).get("work_packages") or {}).get(wp) or {}
+            except json.JSONDecodeError:
+                pass
+        descs = {}
+        tasks_md = mdir / "tasks.md"
+        if tasks_md.exists():
+            for m in re.finditer(r"^\|\s*(T\d+)\s*\|\s*(.+?)\s*\|\s*(WP\d+)\s*\|", tasks_md.read_text(), re.M):
+                if m.group(3) == wp:
+                    descs[m.group(1)] = m.group(2)
+        sub_status = status.get("subtasks") or {}
+        subtasks = [{"id": str(t), "desc": descs.get(str(t), ""), "status": sub_status.get(str(t), "planned")}
+                    for t in fm.get("subtasks") or []]
+        return {"path": path, "frontmatter": fm, "body": body, "subtasks": subtasks, "status": status}
 
     def review_cycles(self, project: Path, mission: str) -> dict[str, int]:
         """Rejections per WP, counted from the canonical event log (read only)."""
@@ -156,6 +186,14 @@ class Kitty:
             raise KittyError("MARK_STATUS_FAILED", (proc.stdout + proc.stderr).strip()[-1500:])
         return ids
 
+    def add_history(self, project: Path, mission: str, wp: str, agent: str, note: str) -> None:
+        """Append a line to the WP file's `## Activity Log`. In 3.2.7 only the host CLI writes that section;
+        orchestrator-api `append-history` records an event-log note only."""
+        proc = self._run(project, ["agent", "tasks", "add-history", wp, "--mission", mission, "--agent", agent,
+                                   "--note", note, "--json"])
+        if proc.returncode != 0:
+            raise KittyError("ADD_HISTORY_FAILED", (proc.stdout + proc.stderr).strip()[-800:])
+
     def submit_for_review(self, project: Path, mission: str, wp: str, actor: str, policy: dict, note: str) -> dict:
         """in_progress -> for_review. spec-kitty's commit gate rejects it if the lane has no commits."""
         args = ["orchestrator-api", "transition", "--mission", mission, "--wp", wp, "--to", "for_review",
@@ -173,6 +211,11 @@ class Kitty:
         return self.api(project, "transition", mission=mission, wp=wp, to=to, actor=actor,
                         policy=json.dumps(policy), review_ref=review_ref,
                         review_result_json=json.dumps(result), note=note)
+
+    def resume_blocked(self, project: Path, mission: str, wp: str, actor: str, policy: dict, note: str) -> dict:
+        """blocked -> in_progress (the only way out of blocked besides canceled)."""
+        return self.api(project, "transition", mission=mission, wp=wp, to="in_progress", actor=actor,
+                        policy=json.dumps(policy), note=note)
 
     def transition(self, project: Path, mission: str, wp: str, to: str, actor: str, note: str | None = None) -> dict:
         """Lanes that need no policy (blocked, planned, canceled)."""

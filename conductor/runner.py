@@ -26,7 +26,7 @@ class Runner:
         log = self.log_path(run_id)
         prompt = self.runs_dir / f"{run_id}.prompt.md"
         prompt.write_text(launch.stdin)  # kept for the run view; also avoids blocking on a pipe
-        env = dict(os.environ, KITTY_CONDUCTOR_RUN=str(run_id))
+        env = dict(os.environ, KITTY_CONDUCTOR_RUN=str(run_id), **(launch.env or {}))
         with prompt.open("rb") as inp, log.open("ab") as out, \
                 (self.runs_dir / f"{run_id}.stderr.log").open("ab") as err:
             proc = subprocess.Popen(
