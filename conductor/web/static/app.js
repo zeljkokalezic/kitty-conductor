@@ -7,8 +7,13 @@ async function refresh() {
   refreshing = true;
   try {
     for (const el of document.querySelectorAll("[data-src]")) {
-      // Don't yank a dropdown out from under the user.
-      if (el.contains(document.activeElement) && document.activeElement.tagName === "SELECT") continue;
+      // Don't yank a field out from under the user: skip this partial while they type or pick in it.
+      const act = document.activeElement;
+      if (el.contains(act) && (act.matches("select, textarea") || act.matches("input") && !/^(button|submit|checkbox|radio|hidden)$/.test(act.type))) continue;
+      // Keep text typed but not sent (focus moved elsewhere) across the swap.
+      const fieldKey = (x) => `${x.form?.getAttribute("action") || ""}|${x.form?.querySelector("[name=context]")?.value || ""}|${x.name}`;
+      const typed = new Map();
+      el.querySelectorAll("textarea, input[type=text], input:not([type])").forEach((x) => { if (x.name && x.value) typed.set(fieldKey(x), x.value); });
       // remember which <details> the user opened or closed, keyed by data-key or the card's WP id
       const keyOf = (d) => d.dataset.key || d.closest(".card")?.querySelector("b")?.textContent || null;
       const open = new Set(), closed = new Set();
@@ -20,6 +25,7 @@ async function refresh() {
         if (html === el._last) continue;  // unchanged: skip the DOM swap
         el._last = html;
         el.innerHTML = html;
+        el.querySelectorAll("textarea, input[type=text], input:not([type])").forEach((x) => { const v = typed.get(fieldKey(x)); if (v && !x.value) x.value = v; });
         for (const d of el.querySelectorAll("details")) {
           const k = keyOf(d);
           if (open.has(k)) d.open = true; else if (closed.has(k)) d.open = false;

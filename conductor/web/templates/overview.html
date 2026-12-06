@@ -1,4 +1,13 @@
 {% extends "base.html" %}
 {% block main %}
+<section>
+  <h2>New mission</h2>
+  {# Outside the live partial: a refresh must never replace what you are typing. #}
+  <form data-api data-reset action="/api/missions/new" class="new-mission">
+    <select name="project">{% for p in cfg.projects %}<option>{{ p.name }}</option>{% endfor %}</select>
+    <textarea name="brief" rows="2" placeholder="What should be built? A sentence or a pasted plan. The specify agent will interview you on the mission page."></textarea>
+    <button>Start</button>
+  </form>
+</section>
 <div data-src="/p/overview">Loading…</div>
 {% endblock %}
