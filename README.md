@@ -112,7 +112,8 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
   **Adopt** hands one to an agent in its existing worktree.
 - **One agent per worktree.** WPs that share an execution lane (worktree) never run at the same time.
   `max_parallel` caps concurrent runs for each agent.
-- **Health checks.** `claude-strata` is only dispatched while the Strata app has a model loaded.
+- **Health checks.** `claude-strata` and `claude-maya` are only dispatched while their local model
+  server (Strata app / Project Maya) has a model loaded.
 - **Usage limits.** The claude pill shows the plan's 5-hour and 7-day usage. This comes from the
   `rate_limit_event` lines in Claude's own output, so it needs no credentials and is only as fresh as
   the last claude run. While a window is exhausted, the agent counts as unhealthy and nothing is dispatched.
@@ -143,7 +144,7 @@ State lives in `.conductor/`:
 |---|---|
 | `conductor/kitty.py` | spec-kitty CLI adapter (JSON envelopes, typed errors) |
 | `conductor/scheduler.py` | `decide()`, a pure decision table, plus the async loop that executes its actions |
-| `conductor/agents.py` | Claude Code / claude-strata argv, per-role sandbox, system notes, transcript rendering |
+| `conductor/agents.py` | Claude Code / local-model wrapper argv, per-role sandbox, system notes, transcript rendering |
 | `conductor/usage.py` | Claude plan usage limits from `rate_limit_event` lines |
 | `conductor/runner.py` | process groups, logs, timeouts, reaping |
 | `conductor/web/` | FastAPI pages and partials, live updates over SSE, vanilla JS (no build step) |

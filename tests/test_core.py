@@ -551,6 +551,43 @@ def test_spec_kitty_health_needs_pytest_in_its_own_python(tmp_path, monkeypatch)
     assert not health.check_spec_kitty("missing-binary").ok
 
 
+def test_local_model_health_probes_its_server(tmp_path, monkeypatch):
+    from conductor import health
+
+    def binary(name):
+        b = tmp_path / name
+        b.write_text("#!/bin/sh\n"); b.chmod(0o755)
+        return b
+    binary("claude-maya")
+    binary("claude-strata")
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    class Resp:
+        def __init__(self, payload): self.payload = payload
+        def json(self): return self.payload
+
+    def fake_get(url, timeout=None):
+        fake_get.url = url
+        return Resp({"data": [{"id": "deepseek-v4.1-flash", "status": {"value": "loaded"}}]})
+    monkeypatch.setattr(health.httpx, "get", fake_get)
+    h = health.check(AgentCfg(binary="claude-maya", health="maya"))
+    assert h.ok and "deepseek" in h.detail and fake_get.url.endswith("/v1/models")
+
+    monkeypatch.setattr(health.httpx, "get", lambda url, timeout=None: Resp({"data": []}))
+    assert not health.check(AgentCfg(binary="claude-maya", health="maya")).ok
+
+    def down(url, timeout=None):
+        raise RuntimeError("connection refused")
+    monkeypatch.setattr(health.httpx, "get", down)
+    assert not health.check(AgentCfg(binary="claude-maya", health="maya")).ok
+
+    # claude-strata still reads its own discovery endpoint
+    monkeypatch.setattr(health.httpx, "get", lambda url, timeout=None: Resp(
+        {"instances": [{"id": 1, "status": "ready", "apiModelId": "qwen"}]}))
+    h = health.check(AgentCfg(binary="claude-strata", health="strata"))
+    assert h.ok and "qwen" in h.detail
+
+
 def test_phase_notes_steer_around_refused_command_forms(tmp_path):
     ad = ClaudeAdapter(AgentCfg(binary="claude"), Permissions())
     for role in ("implement", "mission-review"):
@@ -654,3 +691,23 @@ def test_run_adopted_across_restart_is_judged_by_its_log(tmp_path):
     assert sorted(rn.reap(60)) == sorted([done, gone])
     assert st.run(done).status == "succeeded" and st.run(done).summary == "WP01 handed to review"
     assert st.run(gone).status == "lost"
+
+
+def test_header_pills_hide_down_local_models_and_keep_claude_last():
+    import re as _re
+    from jinja2 import Environment, FileSystemLoader
+    from conductor.health import Health, LOCAL_MODELS
+    from conductor.config import Config
+    env = Environment(loader=FileSystemLoader(str(Path(__file__).parent.parent / "conductor/web/templates")))
+    env.filters.update(ago=lambda t: "now", clock=lambda t: "00:00")
+    env.globals["local_models"] = LOCAL_MODELS
+    cfg = Config.model_construct(agents={
+        "claude-strata": AgentCfg(binary="claude-strata", health="strata"),
+        "claude": AgentCfg(binary="claude"),
+        "claude-maya": AgentCfg(binary="claude-maya", health="maya")})
+    health = {"claude-strata": Health(True, "Strata: qwen"), "claude": Health(False, "usage limit reached"),
+              "claude-maya": Health(False, "Project Maya server not running")}
+    html = env.get_template("_health.html").render(cfg=cfg, health=health, usage={}, usage_next_at=0,
+                                                   spec_kitty_health=Health(False, "pytest missing"))
+    names = _re.findall(r'class="pill[^"]*"[^>]*>([\w-]+) ·', html)
+    assert names == ["claude-strata", "spec-kitty", "claude"]  # maya is down: hidden; claude last even when bad

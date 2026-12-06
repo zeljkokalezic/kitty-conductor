@@ -18,6 +18,7 @@ from markdown_it import MarkdownIt
 
 from .. import config as config_mod
 from ..agents import render_event
+from ..health import LOCAL_MODELS
 from ..kitty import Kitty, KittyError
 from ..runner import Runner
 from ..scheduler import Scheduler
@@ -122,6 +123,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     # Cache-busting: static URLs carry the files' mtime, so a browser never keeps running stale JS/CSS.
     tpl.env.globals["asset_v"] = lambda: int(max(f.stat().st_mtime for f in (HERE / "static").iterdir()))
     tpl.env.globals["columns"] = COLUMNS
+    tpl.env.globals["local_models"] = LOCAL_MODELS
     tpl.env.filters["md"] = lambda text: Markup(_MD.render(text or ""))
 
     def ctx(request: Request, **kw) -> dict:

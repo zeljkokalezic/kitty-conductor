@@ -1,7 +1,7 @@
 """Agent CLI adapters and prompts.
 
-claude and claude-strata share one adapter: claude-strata is a wrapper that points Claude Code at the
-local Strata model and passes every argument through.
+claude, claude-strata and claude-maya share one adapter: claude-strata and claude-maya are wrappers
+that point Claude Code at a local model server (Strata app / Project Maya) and pass every argument through.
 
 Agents work the native spec-kitty way. The conductor runs `spec-kitty agent action implement|review`
 (exactly what /spec-kitty.implement and /spec-kitty.review run) and hands the agent spec-kitty's own

@@ -13,7 +13,7 @@ ROLES = ("implement", "review")
 class AgentCfg(BaseModel):
     binary: str
     kitty_agent: str = "claude"          # value passed to `spec-kitty ... --agent`
-    health: str | None = None            # "strata" -> probe the Strata app before dispatch
+    health: str | None = None            # "strata" / "maya" -> probe a local model server before dispatch
     max_parallel: int = 1
     model: str | None = None             # optional --model passed to the agent CLI
     extra_args: list[str] = Field(default_factory=list)

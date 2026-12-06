@@ -1,4 +1,4 @@
-"""Agent health: is the binary installed, and (for claude-strata) is a local model loaded?"""
+"""Agent health: is the binary installed, and (for a local-model wrapper) is a model loaded?"""
 
 from __future__ import annotations
 
@@ -12,6 +12,9 @@ import httpx
 from .config import AgentCfg
 
 STRATA_URL = "http://127.0.0.1:47831/api/native"
+MAYA_URL = "http://127.0.0.1:8080/v1/models"
+# Health kinds that probe a local model server instead of Claude's plan: no usage limits, no real cost.
+LOCAL_MODELS = {"strata", "maya"}
 
 
 @dataclass
@@ -32,6 +35,15 @@ def check(cfg: AgentCfg) -> Health:
         if not ready:
             return Health(False, "no model loaded in Strata")
         return Health(True, f"Strata: {ready[0].get('apiModelId', 'model ready')}")
+    if cfg.health == "maya":
+        try:
+            data = httpx.get(MAYA_URL, timeout=2).json()
+        except Exception:
+            return Health(False, "Project Maya server not running")
+        loaded = [m for m in data.get("data") or [] if (m.get("status") or {}).get("value") == "loaded"]
+        if not loaded:
+            return Health(False, "no model loaded in Project Maya")
+        return Health(True, f"Project Maya: {loaded[0].get('id', 'model ready')}")
     return Health(True, "ready")
 
 

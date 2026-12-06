@@ -1,4 +1,6 @@
-{% for name, h in health.items() %}
+{#- Header pills. Local-model agents (Strata, Maya) only while their model is up; then spec-kitty if it is broken;
+    the Claude plan agents last, so their usage pill always sits next to the live status. -#}
+{% macro pill(name, h) %}
   {% set u = usage.get(name) %}
   <span class="pill {{ 'ok' if h.ok else 'bad' }}" title="{{ h.detail }}">{{ name }} · {{ h.detail }}
     {%- if u and u.windows %}
@@ -11,7 +13,9 @@
     <form data-api action="/api/usage/refresh" class="usage-refresh"><button title="Check Claude usage now">↻</button></form>
     {%- endif %}
   </span>
-{% endfor %}
+{% endmacro %}
+{% for name, h in health.items() if cfg.agents[name].health in local_models and h.ok %}{{ pill(name, h) }}{% endfor %}
 {% if spec_kitty_health and not spec_kitty_health.ok %}
   <span class="pill bad" title="{{ spec_kitty_health.detail }}">spec-kitty · {{ spec_kitty_health.detail }}</span>
 {% endif %}
+{% for name, h in health.items() if cfg.agents[name].health not in local_models %}{{ pill(name, h) }}{% endfor %}

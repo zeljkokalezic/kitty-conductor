@@ -10,6 +10,10 @@ agents:
   claude:
     binary: claude
     max_parallel: 2
+  claude-maya:              # Claude Code against the model loaded in Project Maya (fixed address/key)
+    binary: claude-maya
+    health: maya            # don't dispatch unless Maya's server has a model loaded
+    max_parallel: 1         # one local model
 
 routing:
   implement: claude-strata

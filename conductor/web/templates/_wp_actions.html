@@ -26,6 +26,10 @@
       <form data-api action="/api/dispatch">{{ hidden(w.wp_id) }}
         <input type="hidden" name="role" value="review">{{ agent_select('review') }}
         <button>Review</button></form>
+    {% elif c.flag and w.lane == 'in_review' %}
+      <form data-api action="/api/dispatch" data-confirm="Start a fresh review of {{ w.wp_id }} with the chosen agent? It works under the existing review claim; Retry instead resumes the last reviewer's own session.">
+        {{ hidden(w.wp_id) }}<input type="hidden" name="role" value="review">{{ agent_select('review') }}
+        <button>Review again</button></form>
     {% elif (c.external or c.flag) and w.lane in ('claimed', 'in_progress') %}
       <form data-api action="/api/adopt" data-confirm="{{ 'Start a fresh session' if c.flag else 'Hand ' ~ w.wp_id ~ ' to an agent' }} in its existing workspace (with the latest review feedback)?">
         {{ hidden(w.wp_id) }}{{ agent_select('implement') }}<button>{{ 'Restart fresh' if c.flag else 'Adopt' }}</button></form>

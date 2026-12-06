@@ -340,7 +340,7 @@ class Scheduler:
         self.health = dict(zip(self.cfg.agents, results))
         recent = self.state.runs(limit=40)
         for name, acfg in self.cfg.agents.items():
-            if acfg.health == "strata":
+            if acfg.health in health.LOCAL_MODELS:
                 continue  # local model: no plan limits
             logs = [(r.id, Path(r.log_path)) for r in recent if r.agent == name and r.log_path][:8]
             from_runs = await asyncio.to_thread(usage.latest, logs)
@@ -367,9 +367,9 @@ class Scheduler:
 
     # ---- loop ----------------------------------------------------------------
     async def refresh_usage(self) -> None:
-        """Poll `claude -p /usage` once per distinct Claude binary (claude-strata runs a local model)."""
+        """Poll `claude -p /usage` once per distinct Claude binary (local-model wrappers skip it)."""
         async with self._usage_lock:
-            binaries = {a.binary for a in self.cfg.agents.values() if a.health != "strata"}
+            binaries = {a.binary for a in self.cfg.agents.values() if a.health not in health.LOCAL_MODELS}
             for b in binaries:
                 prev = self._polled.get(b)
                 u = await asyncio.to_thread(usage.poll, b, self.cfg.data_dir)
@@ -411,8 +411,8 @@ class Scheduler:
         for rid in await asyncio.to_thread(self.runner.reap, self.cfg.limits.run_timeout_min):
             r = self.state.run(rid)
             acfg = self.cfg.agents.get(r.agent) if r else None
-            if r and acfg and acfg.health == "strata" and r.cost_usd:
-                # Claude Code prices tokens as if a Claude model ran them; a local Strata model costs nothing.
+            if r and acfg and acfg.health in health.LOCAL_MODELS and r.cost_usd:
+                # Claude Code prices tokens as if a Claude model ran them; a local model costs nothing.
                 self.state.update_run(rid, cost_usd=None)
                 r = self.state.run(rid)
             if r:
