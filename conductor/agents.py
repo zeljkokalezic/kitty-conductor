@@ -78,9 +78,16 @@ PHASE_NOTE = (
 SHELL_NOTE = (
     "Run git in another directory with `git -C <path> ...`, never `cd <path> && git ...` (that form needs an "
     "approval nobody can give). Command substitution like $(...) or backticks is refused: run the inner "
-    "command first and use its output. Only read files inside your working directories and the extra "
-    "directories you were given. "
+    "command first and use its output. Also refused: variable prefixes (`FOO=1 node ...`: pass it as an "
+    "argument or set it inside the script), `bash`/`sh` scripts (write a .mjs and run it with node), "
+    "node_modules/.bin paths (use `npx <tool>`), and globs given to sed, rm, cp or mv (name each file). "
+    "Only read files inside your working directories and the extra directories you were given. "
 )
+
+# Read-only commands every role may run, whatever its configured allowlist: spec-kitty's own WP prompts tell
+# implementers and reviewers to load charter sections, and agents time-stamp evidence and measure bundles.
+BASE_ALLOWED = ["Bash(spec-kitty charter context *)", "Bash(date)", "Bash(date +*)", "Bash(date -I*)",
+                "Bash(gzip -c *)"]
 
 
 CHAT_PROMPT = (
@@ -140,7 +147,7 @@ class ClaudeAdapter:
         self.cfg = cfg
         self.perms = perms
 
-    def _common(self, role: str, sb: Sandbox | None) -> list[str]:
+    def _common(self, role: str, sb: Sandbox | None, cwd: Path | None = None) -> list[str]:
         if role in PHASE_ROLES:
             note = PHASE_EXTRA.get(role, "") + PHASE_NOTE.format(phase=role, service=SERVICE_BIN, shell=SHELL_NOTE)
         else:
@@ -159,6 +166,10 @@ class ClaudeAdapter:
                      else self.perms.design_allowed_tools if role in DESIGN
                      else self.perms.closeout_allowed_tools if role in CLOSEOUT
                      else self.perms.allowed_tools)
+        if cwd:  # agents follow SHELL_NOTE and write `git -C <their own dir> diff ...`: same command, same rule
+            allow += [f"Bash(git -C {cwd} {r[len('Bash(git '):]}" for r in list(allow)
+                      if r.startswith("Bash(git ") and r != "Bash(git *)"]
+        allow += [r for r in BASE_ALLOWED if r not in allow]
         allow.append(f"Bash({SERVICE_BIN} *)")
         deny: list[str] = ["NotebookEdit"] if role == "review" else []
         # Nothing the conductor starts ever publishes: no pushes, and only the merge phase merges.
@@ -170,8 +181,10 @@ class ClaudeAdapter:
             for d in [*sb.read_only, sb.scratch]:
                 args += ["--add-dir", str(d)]
             if role == "review":
-                allow += [f"Write(/{d}/tasks/*/review-feedback-*.md)" for d in sb.read_only]
-                allow += [f"Write(/{sb.scratch}/**)", f"Edit(/{sb.scratch}/**)"]
+                # Claude Code checks every file write against Edit(path) rules: a path-scoped Write(path) allow
+                # rule is ignored, which refused the reviewer's feedback file.
+                allow += [f"Edit(/{d}/tasks/*/review-feedback-*.md)" for d in sb.read_only]
+                allow += [f"Edit(/{sb.scratch}/**)"]
             else:  # phases write kitty-specs/ through spec-kitty (it isn't in their read_only list)
                 for d in sb.read_only:
                     deny += [f"Edit(/{d}/**)", f"Write(/{d}/**)", f"NotebookEdit(/{d}/**)"]
@@ -190,11 +203,11 @@ class ClaudeAdapter:
         return {"TMPDIR": str(sb.scratch), "TMP": str(sb.scratch), "TEMP": str(sb.scratch)}
 
     def start(self, role: str, prompt: str, cwd: Path, session_id: str, sb: Sandbox | None = None) -> Launch:
-        return Launch([self.cfg.binary, "-p", "--session-id", session_id, *self._common(role, sb)],
+        return Launch([self.cfg.binary, "-p", "--session-id", session_id, *self._common(role, sb, cwd)],
                       prompt, cwd, self._env(sb))
 
     def resume(self, role: str, prompt: str, cwd: Path, session_id: str, sb: Sandbox | None = None) -> Launch:
-        return Launch([self.cfg.binary, "-p", "--resume", session_id, *self._common(role, sb)],
+        return Launch([self.cfg.binary, "-p", "--resume", session_id, *self._common(role, sb, cwd)],
                       prompt, cwd, self._env(sb))
 
 

@@ -232,7 +232,8 @@ def test_one_line_activity_summary():
 
 def test_sandbox_flags(tmp_path):
     from conductor.agents import Sandbox
-    ad = ClaudeAdapter(AgentCfg(binary="claude"), Permissions(allowed_tools=["Read"], review_allowed_tools=["Read"]))
+    ad = ClaudeAdapter(AgentCfg(binary="claude"), Permissions(allowed_tools=["Read", "Bash(git *)"],
+                                                              review_allowed_tools=["Read", "Bash(git diff *)"]))
     sb = Sandbox(read_only=[Path("/repo/kitty-specs/m")], scratch=tmp_path / "scratch" / "7")
     for role in ("implement", "review"):
         launch = ad.start(role, "p", Path("/w"), "sid", sb)
@@ -241,11 +242,14 @@ def test_sandbox_flags(tmp_path):
         assert str(sb.scratch) in argv
         allow = argv[argv.index("--allowedTools") + 1:]
         if role == "review":
-            assert "Write(//repo/kitty-specs/m/tasks/*/review-feedback-*.md)" in allow
-            assert f"Write(/{sb.scratch}/**)" in allow
+            assert "Edit(//repo/kitty-specs/m/tasks/*/review-feedback-*.md)" in allow
+            assert f"Edit(/{sb.scratch}/**)" in allow and not any(r.startswith("Write(") for r in allow)
+            assert "Bash(git -C /w diff *)" in allow and not any(r.startswith("Bash(git -C *") for r in allow)
         else:
             deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
             assert "Edit(//repo/kitty-specs/m/**)" in deny and "Write(//repo/kitty-specs/m/**)" in deny
+            assert not any(r.startswith("Bash(git -C") for r in allow)  # `git *` already covers it
+        assert "Bash(spec-kitty charter context *)" in allow  # spec-kitty's WP prompts run it
         assert launch.env["TMPDIR"] == str(sb.scratch) and sb.scratch.is_dir()
 
 
