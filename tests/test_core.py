@@ -288,3 +288,15 @@ def test_parse_claude_usage_command_output():
     assert datetime.fromtimestamp(s.resets_at, ZoneInfo("Europe/Belgrade")).strftime("%d %H:%M") == "06 16:40"
     assert u.status == "rejected" and u.limited  # one exhausted window blocks dispatch
     assert parse_usage_text("Login required", now) is None
+
+
+def test_notes_never_carry_issue_like_refs(monkeypatch, tmp_path):
+    import subprocess
+    from conductor.kitty import Kitty
+    from conductor.scheduler import kitty_safe
+    assert kitty_safe("run #12 (cycle 6), see #1738") == "run 12 (cycle 6), see 1738"
+    seen = {}
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: seen.setdefault("argv", argv) and
+                        subprocess.CompletedProcess(argv, 0, "", ""))
+    Kitty().add_history(tmp_path, "m", "WP03", "claude", "Kitty Conductor run #13: approved")
+    assert "Kitty Conductor run 13: approved" in seen["argv"]

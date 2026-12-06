@@ -60,6 +60,8 @@ class Kitty:
         self.timeout = timeout
 
     def _run(self, project: Path, args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+        # Notes end up in tasks/*.md, where spec-kitty's issue-matrix gate reads any `#123` as a GitHub issue.
+        args = [re.sub(r"#(?=\d)", "", a) if i and args[i - 1] == "--note" else a for i, a in enumerate(args)]
         return subprocess.run(
             [self.binary, *args], cwd=cwd or project, capture_output=True, text=True,
             timeout=self.timeout, stdin=subprocess.DEVNULL,

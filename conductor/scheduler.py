@@ -48,6 +48,13 @@ def run_outcome(role: str, lane: str) -> dict:
     return {"lane": lane, **({"status": status} if status else {})}
 
 
+def kitty_safe(text: str) -> str:
+    """spec-kitty's issue-matrix gate reads every `#123` in tasks/*.md as a GitHub issue and then refuses
+    approval until the issue has a verdict. Never write one: 'run #12' becomes 'run 12'."""
+    import re
+    return re.sub(r"#(?=\d)", "", text)
+
+
 def _one_line(text: str | None, limit: int = 900) -> str:
     """Activity Log entries are single markdown list lines: drop tags, collapse whitespace, trim."""
     import re
@@ -444,6 +451,7 @@ class Scheduler:
     # ---- activity log --------------------------------------------------------
     async def history(self, project: str, mission: str, wp: str, agent: str, note: str) -> None:
         """Best effort: a failed Activity Log write is logged, never blocks the loop."""
+        note = kitty_safe(note)
         try:
             await self._kitty(self.kitty.add_history, self.project_path(project), mission, wp, agent, note)
         except (KittyError, OSError) as e:
