@@ -1,10 +1,55 @@
 # Kitty Conductor
 
-A thin orchestrator and dashboard for [spec-kitty](https://github.com/spec-kitty/spec-kitty) missions.
-It drives a mission **from a one-line brief to its retrospective** using spec-kitty's own commands. You
-answer the agents' questions and approve at the gates you choose.
+**A local software factory for solo devs.** A thin orchestrator and dashboard for
+[spec-kitty](https://github.com/spec-kitty/spec-kitty) missions. It drives a mission **from a one-line
+brief to its retrospective** using spec-kitty's own commands. You answer the agents' questions and
+approve at the gates you choose.
 
 ![Overview](docs/screenshots/overview.png)
+
+## How it works
+```mermaid
+flowchart LR
+    you(["👤 you"])
+
+    subgraph phases ["Design pipeline — each phase runs in a fresh agent session"]
+        direction TB
+        specify["Specify<br/>agent interviews you"] --> plan["Plan"] --> tasks["Tasks<br/>work packages"] --> analyze["Analyze"]
+    end
+
+    subgraph build ["Build — the WP loop"]
+        direction TB
+        impl["Implementer agent"] -- for_review --> reviewer["Reviewer agent"]
+        reviewer -- "review-feedback → rework" --> impl
+    end
+
+    subgraph closeout ["Closeout"]
+        direction TB
+        accept["Accept"] --> gate{"Merge gate<br/>dry run shown"} --> merge["Merge<br/>never pushes"] --> mreview["Mission review"] --> retro["Retrospective"]
+    end
+
+    you -->|"one-line brief"| specify
+    analyze --> impl
+    reviewer -->|"every WP approved"| accept
+    you -.->|"approve gates · answer question cards"| phases
+    you -.->|"chat with agents · reply to flagged WPs"| build
+```
+
+The conductor reads where a mission is from spec-kitty's own artifacts and decides who runs when.
+Work packages move through the lanes below; the conductor steps in only when something goes wrong:
+
+```mermaid
+stateDiagram-v2
+    planned --> in_progress: agent action implement (worktree prepared)
+    in_progress --> for_review: agent moves the WP on
+    for_review --> in_review: agent action review
+    in_review --> approved: reviewer approves
+    in_review --> planned: review-feedback-N.md (fix-mode prompt)
+    in_progress --> blocked: stuck run · max review cycles
+    for_review --> blocked: stuck run · max review cycles
+    blocked --> in_progress: you unblock or message the agent
+    approved --> [*]: all WPs done → accept
+```
 
 ## What it does
 - **Full mission pipeline.** Specify → Plan → Tasks → Analyze → Build → Accept → Merge → Mission review → Retro,
