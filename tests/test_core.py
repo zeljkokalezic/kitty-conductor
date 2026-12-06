@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from conductor.agents import ClaudeAdapter, parse_outcome
+from conductor.agents import ClaudeAdapter
 from conductor.config import AgentCfg, Config, Limits, Permissions, ProjectCfg, Routing
-from conductor.kitty import KittyError, parse_envelope
-from conductor.scheduler import Snapshot, WPInfo, decide
+from conductor.kitty import KittyError, parse_action_output, parse_envelope
+from conductor.scheduler import Snapshot, WPInfo, decide, run_outcome
 from conductor.state import Run, State
 
 
@@ -54,41 +54,51 @@ def test_for_review_goes_to_reviewer(cfg):
     assert d(cfg, s, {"WP01": run(outcome={"status": "done"})}) == [("review", "WP01", "claude")]
 
 
-def test_implementer_done_is_submitted(cfg):
-    s = snap(WPInfo("WP01", "in_progress", []))
-    assert d(cfg, s, {"WP01": run(outcome={"status": "done"})}) == [("submit", "WP01", "strata")]
-
-
-def test_implementer_blocked_blocks(cfg):
-    s = snap(WPInfo("WP01", "in_progress", []))
-    assert d(cfg, s, {"WP01": run(outcome={"status": "blocked", "reason": "x"})}) == [("block", "WP01", None)]
-
-
-def test_no_tag_nudges_once_then_flags(cfg):
+def test_run_ended_without_hand_off_nudges_then_conductor_submits(cfg):
     s = snap(WPInfo("WP01", "in_progress", []))
     assert d(cfg, s, {"WP01": run()}) == [("nudge", "WP01", "strata")]
-    assert d(cfg, s, {"WP01": run(kind="nudge")}, nudges={"WP01": 1}) == [("flag", "WP01", None)]
+    assert d(cfg, s, {"WP01": run(kind="nudge")}, nudges={"WP01": 1}) == [("submit", "WP01", "strata")]
 
 
-def test_reviewer_verdict_is_recorded(cfg):
+def test_agent_blocked_wp_is_flagged(cfg):
+    s = snap(WPInfo("WP01", "blocked", []))
+    assert d(cfg, s, {"WP01": run()}) == [("flag", "WP01", None)]
+    assert d(cfg, s) == []  # blocked by someone else: not ours to flag
+
+
+def test_review_without_verdict_nudges_then_flags(cfg):
     s = snap(WPInfo("WP01", "in_review", []))
-    r = run(role="review", agent="claude", outcome={"verdict": "approved", "feedback": "ok"})
-    assert d(cfg, s, {"WP01": r}) == [("verdict", "WP01", "claude")]
+    r = run(role="review", agent="claude")
+    assert d(cfg, s, {"WP01": r}) == [("nudge", "WP01", "claude")]
+    assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}) == [("flag", "WP01", None)]
 
 
-def test_rejection_goes_back_to_implementer(cfg):
+def test_rejected_wp_returns_planned_and_is_reworked(cfg):
+    # native rejection: move-task --to planned; spec-kitty's fix-mode prompt carries the feedback
+    s = snap(WPInfo("WP01", "planned", [], cycles=1, ready=True))
+    assert d(cfg, s, {"WP01": run(role="review", agent="claude")}) == [("rework", "WP01", "strata")]
+    # older flow rejected to in_progress: still reworked
     s = snap(WPInfo("WP01", "in_progress", [], cycles=1))
-    r = run(role="review", agent="claude", outcome={"verdict": "changes_requested", "feedback": "fix"})
-    assert d(cfg, s, {"WP01": r}) == [("rework", "WP01", "strata")]
+    assert d(cfg, s, {"WP01": run(role="review", agent="claude")}) == [("rework", "WP01", "strata")]
+
+
+def test_run_outcome_from_lane():
+    assert run_outcome("review", "approved")["verdict"] == "approved"
+    assert run_outcome("review", "planned")["verdict"] == "changes_requested"
+    assert "verdict" not in run_outcome("review", "in_review")
+    assert run_outcome("implement", "for_review")["status"] == "done"
+    assert run_outcome("implement", "blocked")["status"] == "blocked"
+    assert "status" not in run_outcome("implement", "in_progress")
 
 
 def test_too_many_rejections_blocks(cfg):
-    s = snap(WPInfo("WP01", "in_progress", [], cycles=3))
-    r = run(role="review", agent="claude", outcome={"verdict": "changes_requested"})
-    assert d(cfg, s, {"WP01": r}) == [("block", "WP01", None)]
+    r = run(role="review", agent="claude")
+    for lane in ("planned", "in_progress"):
+        s = snap(WPInfo("WP01", lane, [], cycles=3, ready=True))
+        assert d(cfg, s, {"WP01": r}) == [("block", "WP01", None)]
     # an Unblock forgives the earlier rejections
     s = snap(WPInfo("WP01", "planned", [], cycles=3, forgiven=3, ready=True))
-    assert d(cfg, s, {"WP01": r}) == [("implement", "WP01", "strata")]
+    assert d(cfg, s, {"WP01": r}) == [("rework", "WP01", "strata")]
 
 
 def test_external_work_is_left_alone(cfg):
@@ -126,15 +136,17 @@ def test_all_approved_completes(cfg):
     assert d(cfg, s) == [("complete", None, None)]
 
 
-def test_parse_outcome():
-    assert parse_outcome("implement", "all good\n<status>done</status>") == {"status": "done", "reason": ""}
-    assert parse_outcome("implement", "<status>blocked</status><reason>no npm</reason>")["reason"] == "no npm"
-    assert parse_outcome("implement", "I think I'm done") == {}
-    out = parse_outcome("review", "<verdict>changes_requested</verdict>\n<feedback>\n- fix X\n</feedback>")
-    assert out == {"verdict": "changes_requested", "feedback": "- fix X"}
-    # the last tag wins (the prompt itself may be quoted earlier)
-    assert parse_outcome("review", "<verdict>approved</verdict> ... <verdict>changes_requested</verdict>")["verdict"] \
-        == "changes_requested"
+def test_parse_action_output(tmp_path):
+    pf = tmp_path / "WP03-implement.md"
+    pf.write_text("# Fix mode prompt")
+    out = (f"✓ Claimed WP03 (agent: claude)\n\n📍 Workspace: cd /repo/.worktrees/m-lane-c\n"
+           f"🔧 Fix mode — Cycle 4: focused prompt from review artifact\n\n▶▶▶ NEXT STEP: Read the full fix-mode "
+           f"prompt file now:\n    cat {pf}\n\nAfter implementation, run:\n")
+    info = parse_action_output(0, out, "")
+    assert info["workspace_path"] == "/repo/.worktrees/m-lane-c" and info["prompt"] == "# Fix mode prompt"
+    assert info["fix_mode"]
+    with pytest.raises(KittyError, match="not in for_review"):
+        parse_action_output(1, "Error: WP03 is not in for_review\n", "")
 
 
 def test_parse_envelope():
@@ -160,7 +172,9 @@ def test_claude_argv_has_no_bypass_flags_and_reviewer_cannot_edit():
     for argv in (impl, rev):
         assert not any("dangerously" in a or a == "--yolo" for a in argv)
         assert argv[0] == "claude-strata" and argv[-1] != "p"  # prompt goes on stdin
-    assert "--disallowedTools" in rev and "Edit" not in rev[rev.index("--allowedTools"):]
+    # reviewers run in default mode: edits not explicitly allowed are refused
+    assert rev[rev.index("--permission-mode") + 1] == "default"
+    assert "Edit" not in rev[rev.index("--allowedTools"):]
 
 
 def test_state_roundtrip(tmp_path):
@@ -182,7 +196,7 @@ def test_wp_subtasks_reads_frontmatter_roster(tmp_path):
     assert Kitty().wp_subtasks(tmp_path, "m", "WP01") == ["T001", "T002"]
 
 
-def test_prior_feedback_reaches_implementer_and_reviewer(tmp_path, cfg):
+def test_review_prompt_lists_prior_cycles(tmp_path, cfg):
     from conductor.kitty import Kitty
     from conductor.runner import Runner
     from conductor.scheduler import Scheduler
@@ -191,18 +205,12 @@ def test_prior_feedback_reaches_implementer_and_reviewer(tmp_path, cfg):
     d = proj / "kitty-specs" / "m" / "tasks" / "WP03-gen"
     d.mkdir(parents=True)
     (d / "review-cycle-1.md").write_text("old")
-    (d / "review-cycle-2.md").write_text("# cycle 2\n**Verdict: changes requested** fix the catch body")
     st = State(tmp_path / "db")
     sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
-    name = proj.name
-    sch.snapshots[(name, "m")] = snap(WPInfo("WP03", "planned", [], cycles=2, ready=True))
-    sch.snapshots[(name, "m")].project = name
-    cycle, path, text = sch.prior_feedback(name, "m", "WP03")
-    assert cycle == 2 and "catch body" in text
-    assert "catch body" in sch._feedback_section(name, "m", "WP03")
-    assert "catch body" in sch._prior_review_section(name, "m", "WP03", WPInfo("WP03", "for_review", [], cycles=2))
-    # a WP that was never rejected gets no feedback section
-    assert sch._prior_review_section(name, "m", "WP03", WPInfo("WP03", "for_review", [])) == ""
+    info = {"workspace_path": "/w", "stdout": "📍 Workspace: cd /w", "prompt_path": "/tmp/p.md", "prompt": "BODY"}
+    rev = sch._preamble(proj.name, "m", "WP03", "review", info)
+    assert "review-cycle-1.md" in rev and rev.endswith("BODY") and "Do not run that command again" in rev
+    assert "review-cycle-1.md" not in sch._preamble(proj.name, "m", "WP03", "implement", info)
 
 
 def test_current_run_prefers_active_over_newer_finished(tmp_path):
@@ -230,7 +238,53 @@ def test_sandbox_flags(tmp_path):
         argv = launch.argv
         assert ["--add-dir", "/repo/kitty-specs/m"] == argv[argv.index("--add-dir"):argv.index("--add-dir") + 2]
         assert str(sb.scratch) in argv
-        deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
-        assert "Edit(//repo/kitty-specs/m/**)" in deny and "Write(//repo/kitty-specs/m/**)" in deny
-        assert ("Edit" in deny) == (role == "review")
+        allow = argv[argv.index("--allowedTools") + 1:]
+        if role == "review":
+            assert "Write(//repo/kitty-specs/m/tasks/*/review-feedback-*.md)" in allow
+            assert f"Write(/{sb.scratch}/**)" in allow
+        else:
+            deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
+            assert "Edit(//repo/kitty-specs/m/**)" in deny and "Write(//repo/kitty-specs/m/**)" in deny
         assert launch.env["TMPDIR"] == str(sb.scratch) and sb.scratch.is_dir()
+
+
+def test_usage_from_rate_limit_events(tmp_path):
+    from conductor import usage
+    log = tmp_path / "9.jsonl"
+    ev = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 4102444800,
+          "unifiedWindows": {"seven_day": {"utilization": 0.53, "resetsAt": 4102444800, "status": "allowed"},
+                             "five_hour": {"utilization": 0.97, "resetsAt": 4102444800, "status": "allowed"}}}}
+    log.write_text('{"type":"system"}\n' + json.dumps(ev) + '\n{"type":"result"}\n')
+    u = usage.latest([(9, log)])
+    assert [(w.label, w.pct, w.level) for w in u.windows] == [("5h", 97, "bad"), ("7d", 53, "ok")]
+    assert u.run_id == 9 and not u.limited
+    ev["rate_limit_info"]["status"] = "rejected"
+    log.write_text(json.dumps(ev) + "\n")
+    import os
+    os.utime(log, (time.time() + 5, time.time() + 5))  # new mtime: cache miss
+    assert usage.latest([(9, log)]).limited
+    assert usage.latest([(1, tmp_path / "missing.jsonl")]) is None
+
+
+def test_usage_window_reset_since_reading():
+    from conductor.usage import Window
+    w = Window("five_hour", 0.99, time.time() - 60, "allowed")
+    assert w.expired and w.level == "stale"
+    assert not Window("five_hour", 0.99, time.time() + 60, "allowed").expired
+
+
+def test_parse_claude_usage_command_output():
+    from conductor.usage import parse_usage_text
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    now = datetime(2026, 12, 6, 11, 50, tzinfo=ZoneInfo("Europe/Belgrade")).timestamp()
+    text = ("You are currently using your subscription to power your Claude Code usage\n\n"
+            "Current session: 6% used · resets Dec 6, 4:40pm (Europe/Belgrade)\n"
+            "Current week (all models): 1% used · resets Dec 13, 6am (Europe/Belgrade)\n"
+            "Current week (Sonnet only): 100% used · resets Dec 13, 6am (Europe/Belgrade)\n\nLast 24h · ...")
+    u = parse_usage_text(text, now)
+    assert [(w.label, w.pct) for w in u.windows] == [("5h", 6), ("7d", 1), ("7d sonnet", 100)]
+    s = u.windows[0]
+    assert datetime.fromtimestamp(s.resets_at, ZoneInfo("Europe/Belgrade")).strftime("%d %H:%M") == "06 16:40"
+    assert u.status == "rejected" and u.limited  # one exhausted window blocks dispatch
+    assert parse_usage_text("Login required", now) is None

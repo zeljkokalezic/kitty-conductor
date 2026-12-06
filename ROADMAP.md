@@ -45,6 +45,15 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
 12. **Run as a service.** A systemd user service, multi-project setup, and a token on the dashboard
     if it is ever exposed beyond localhost.
 
+## Found while switching to native commands
+
+- **Run `/spec-kitty.analyze` automatically.** `agent action implement` refuses until a current
+  `analysis-report.md` exists. The conductor could dispatch an analyze run when it sees
+  `analysis_report_required`, instead of flagging the WP.
+- **Tighter spec-kitty allowlists.** Claude Code's glob rules also match text inside a quoted `--note`, so
+  role scoping of `move-task` is best effort. The outcome check catches self-approval. A small wrapper
+  command (`kc-handoff for_review|approve|reject`) would make it exact.
+
 ## Upstream
 
 - **File a spec-kitty issue.** `docs/guides/how-to/collaboration/build-custom-orchestrator.md` passes
@@ -58,6 +67,15 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
   - the WP loop on orchestrator-api: implement, review, rework, block, nudge and adopt;
   - a dashboard with per-mission autopilot;
   - end-to-end test on a scratch mission.
+- **v0.2** (2026-12-06):
+  - agents run spec-kitty's native implement and review flow, with fix-mode prompts, checklists,
+    baselines and native verdicts;
+  - the conductor reads outcomes from lanes;
+  - a blocking-only review policy;
+  - per-role sandbox and scratch folders;
+  - an Activity Log line per hand-off;
+  - Claude usage limits on the agent pill;
+  - double-dispatch guard.
 - **v0.1.1:**
   - live updates on every page, including the health pills and run details;
   - a live/reconnecting indicator;

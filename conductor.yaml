@@ -30,7 +30,10 @@ permissions:                  # no bypass flags: acceptEdits + explicit allowlis
                   "Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)",
                   "Bash(diff *)", "Bash(jq *)", "Bash(echo *)", "Bash(printf *)", "Bash(pwd)", "Bash(test *)",
                   "Bash(true)", "Bash(sed *)", "Bash(awk *)", "Bash(mkdir *)", "Bash(cp *)", "Bash(mv *)",
-                  "Bash(cd *)", "Bash(spec-kitty agent tasks status *)"]
+                  "Bash(cd *)",
+                  "Bash(spec-kitty agent tasks status *)", "Bash(spec-kitty agent tasks mark-status *)",
+                  "Bash(spec-kitty agent tasks move-task * --to for_review*)",
+                  "Bash(spec-kitty agent tasks move-task * --to blocked*)"]
   review_allowed_tools: [Read, Glob, Grep,
                          "Bash(git log *)", "Bash(git diff *)", "Bash(git show *)", "Bash(git status *)",
                          "Bash(git rev-parse *)", "Bash(git ls-files *)", "Bash(git blame *)",
@@ -38,7 +41,10 @@ permissions:                  # no bypass flags: acceptEdits + explicit allowlis
                          "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
                          "Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(sort *)", "Bash(uniq *)",
                          "Bash(cut *)", "Bash(diff *)", "Bash(jq *)", "Bash(echo *)", "Bash(printf *)",
-                         "Bash(pwd)", "Bash(test *)", "Bash(true)", "Bash(sed -n *)", "Bash(awk *)", "Bash(cd *)"]
+                         "Bash(pwd)", "Bash(test *)", "Bash(true)", "Bash(sed -n *)", "Bash(awk *)", "Bash(cd *)",
+                         "Bash(spec-kitty agent tasks status *)",
+                         "Bash(spec-kitty agent tasks move-task * --to approved*)",
+                         "Bash(spec-kitty agent tasks move-task * --to planned*)"]
 
 policy:                       # recorded by spec-kitty on every transition (orchestrator-api --policy)
   orchestrator_id: kitty-conductor

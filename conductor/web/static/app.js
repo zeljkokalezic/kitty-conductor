@@ -35,20 +35,26 @@ async function refresh() {
 }
 
 // ---- live indicator + SSE with polling fallback ----------------------------------
-let lastTick = 0, lastRefresh = 0, connected = false;
+let lastTick = 0, lastRefresh = 0, connected = false, nextTickAt = 0;
 const live = document.getElementById("live");
 
+// Counts down to the conductor's next scheduler tick, which pushes the next update.
 function paintLive() {
   if (!live) return;
-  const ago = lastRefresh ? Math.round((Date.now() - lastRefresh) / 1000) : null;
   live.className = "live " + (connected ? "on" : "off");
-  live.textContent = connected ? (ago === null ? "live" : `live · ${ago}s`) : "reconnecting…";
+  if (!connected) { live.textContent = "reconnecting…"; return; }
+  const left = nextTickAt ? Math.ceil(nextTickAt - Date.now() / 1000) : null;
+  live.textContent = left === null ? "live" : left > 0 ? `live · next update in ${left}s` : "live · updating…";
 }
 
 function connect() {
   const es = new EventSource("/sse/ticks");
   es.onopen = () => { connected = true; paintLive(); refresh(); };
-  es.onmessage = () => { lastTick = Date.now(); connected = true; refresh(); };
+  es.onmessage = (m) => {
+    lastTick = Date.now(); connected = true;
+    try { const d = JSON.parse(m.data); if (d.next) nextTickAt = d.next; } catch (_) { /* older server */ }
+    paintLive(); refresh();
+  };
   es.onerror = () => { connected = false; paintLive(); };  // EventSource retries on its own
 }
 
@@ -148,3 +154,16 @@ document.addEventListener("click", (e) => {
   if (getSelection().toString()) return;  // let people select text on cards
   location.href = card.dataset.href;
 });
+
+// Countdowns (e.g. the next Claude usage check): count down every second between server refreshes.
+function paintCountdowns() {
+  const now = Date.now() / 1000;
+  for (const el of document.querySelectorAll(".countdown[data-until]")) {
+    const left = Math.round(Number(el.dataset.until) - now);
+    el.textContent = !Number(el.dataset.until) || left <= 0 ? "checking…"
+      : "next check in " + (left >= 60 ? `${Math.floor(left / 60)}m ${String(left % 60).padStart(2, "0")}s` : `${left}s`);
+  }
+}
+paintCountdowns();
+setInterval(paintCountdowns, 1000);
+document.addEventListener("refreshed", paintCountdowns);

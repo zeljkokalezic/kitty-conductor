@@ -34,6 +34,26 @@ def parse_envelope(stdout: str) -> dict:
     return env.get("data") or {}
 
 
+_WORKSPACE_RE = re.compile(r"Workspace:\s*cd\s+(\S.*?)\s*$", re.M)
+_PROMPT_RE = re.compile(r"NEXT STEP:.*?\n\s*cat\s+(\S.*?)\s*$", re.M | re.S)
+
+
+def parse_action_output(code: int, stdout: str, stderr: str) -> dict:
+    out = (stdout or "") + ("\n" + stderr if stderr else "")
+    ws = _WORKSPACE_RE.search(stdout or "")
+    pr = _PROMPT_RE.search(stdout or "")
+    if code != 0 or not ws or not pr:
+        err = next((l.strip() for l in out.splitlines() if l.strip().startswith("Error")), None)
+        raise KittyError("ACTION_FAILED", err or out.strip()[-800:] or f"exit {code}")
+    prompt_path = Path(pr.group(1))
+    try:
+        prompt = prompt_path.read_text()
+    except OSError as e:
+        raise KittyError("ACTION_FAILED", f"prompt file {prompt_path} unreadable: {e}") from e
+    return {"stdout": stdout, "workspace_path": ws.group(1), "prompt_path": str(prompt_path), "prompt": prompt,
+            "fix_mode": "Fix mode" in stdout}
+
+
 class Kitty:
     def __init__(self, binary: str = "spec-kitty", timeout: int = 300):
         self.binary = binary
@@ -163,6 +183,14 @@ class Kitty:
         return counts
 
     # ---- writes: orchestrator-api only (docs/guides/how-to/collaboration/build-custom-orchestrator.md)
+    def action(self, project: Path, mission: str, wp: str, role: str, agent: str, timeout: int = 1800) -> dict:
+        """Run `spec-kitty agent action implement|review` (what /spec-kitty.implement and /spec-kitty.review
+        do): it claims the WP, prepares the workspace and writes spec-kitty's own agent prompt (fix-mode prompt
+        on rework, checklist and baseline on review). Returns the stdout, workspace and prompt text."""
+        proc = subprocess.run([self.binary, "agent", "action", role, wp, "--mission", mission, "--agent", agent],
+                              cwd=project, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return parse_action_output(proc.returncode, proc.stdout, proc.stderr)
+
     def start_implementation(self, project: Path, mission: str, wp: str, actor: str, policy: dict) -> dict:
         """planned -> claimed -> in_progress; creates the lane worktree. Returns workspace_path, prompt_path, ..."""
         return self.api(project, "start-implementation", mission=mission, wp=wp, actor=actor,

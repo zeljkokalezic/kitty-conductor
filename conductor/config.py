@@ -29,6 +29,7 @@ class Limits(BaseModel):
     run_timeout_min: int = 60
     tick_seconds: int = 5
     max_nudges: int = 1
+    usage_poll_seconds: int = 60          # how often `claude -p /usage` is checked
 
 
 class Permissions(BaseModel):

@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .agents import Launch, parse_outcome, parse_result
+from .agents import Launch, parse_result
 from .state import State
 
 
@@ -65,8 +65,6 @@ class Runner:
 
     def _finish(self, run_id: int, code: int | None, status: str, error: str | None = None) -> None:
         res = parse_result(self.log_path(run_id))
-        run = self.state.run(run_id)
-        outcome = parse_outcome(run.role, res.get("text")) if run else {}
         if status == "succeeded" and res.get("is_error"):
             status = "failed"
         if status == "failed" and not error:
@@ -74,8 +72,7 @@ class Runner:
             if err_log.exists():
                 error = err_log.read_text(errors="replace")[-2000:] or None
         self.state.update_run(run_id, status=status, exit_code=code, ended_at=time.time(),
-                              cost_usd=res.get("cost_usd"), summary=res.get("summary"), error=error,
-                              outcome=outcome or None)
+                              cost_usd=res.get("cost_usd"), summary=res.get("summary"), error=error)
 
     def stop(self, run_id: int, reason: str = "stopped by user") -> None:
         run = self.state.run(run_id)

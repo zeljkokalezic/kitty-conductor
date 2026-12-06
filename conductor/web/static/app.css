@@ -169,3 +169,22 @@ pre.err { color: var(--bad); }
 .md table { border-collapse: collapse; font-size: 13px; }
 .md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
 .md blockquote { margin: 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+
+/* Claude plan usage inside an agent pill */
+.pill .usage { display: inline-flex; gap: 6px; align-items: center; margin-left: 6px; padding-left: 8px;
+  border-left: 1px solid currentColor; }
+.pill .usage .u { position: relative; display: inline-block; min-width: 58px; padding: 0 5px; border-radius: 4px;
+  background: rgba(127, 127, 127, .15); color: var(--fg, inherit); overflow: hidden; font-variant-numeric: tabular-nums; }
+.pill .usage .u i { position: absolute; inset: 0 auto 0 0; z-index: -1; }
+.pill .usage .u { z-index: 0; }
+.pill .usage .u.ok i { background: var(--good-bg); }
+.pill .usage .u.warn i { background: #f5d48a; }
+.pill .usage .u.bad i { background: var(--bad-bg); }
+.pill .usage .u.bad { color: var(--bad); font-weight: 600; }
+.pill .usage .muted { font-size: 11px; }
+.pill .usage .u.stale { opacity: .6; font-style: italic; }
+.pill .usage-refresh { display: inline; margin: 0 0 0 4px; }
+.pill .usage-refresh button { border: 0; background: none; padding: 0 2px; cursor: pointer; color: inherit; font-size: 12px; }
+.pill .warn-text { color: var(--bad); }
+.live, .countdown { font-variant-numeric: tabular-nums; }
+.live { display: inline-block; min-width: 150px; }

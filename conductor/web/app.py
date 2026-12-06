@@ -44,6 +44,15 @@ def _ago(ts: float | None) -> str:
     return f"{s}s ago"
 
 
+def _clock(ts: float | None) -> str:
+    """A reset time: 'at 14:00' today, otherwise 'Mon 14:00'."""
+    if not ts:
+        return ""
+    lt = time.localtime(ts)
+    same_day = time.strftime("%Y%m%d", lt) == time.strftime("%Y%m%d")
+    return time.strftime("at %H:%M" if same_day else "%a %H:%M", lt)
+
+
 def _dur(sec: float | None) -> str:
     if sec is None:
         return ""
@@ -71,11 +80,15 @@ def create_app(cfg_path: Path) -> FastAPI:
     tpl = Jinja2Templates(directory=HERE / "templates")
     tpl.env.filters["ago"] = _ago
     tpl.env.filters["dur"] = _dur
+    tpl.env.filters["clock"] = _clock
+    # Cache-busting: static URLs carry the files' mtime, so a browser never keeps running stale JS/CSS.
+    tpl.env.globals["asset_v"] = lambda: int(max(f.stat().st_mtime for f in (HERE / "static").iterdir()))
     tpl.env.globals["columns"] = COLUMNS
     tpl.env.filters["md"] = lambda text: Markup(_MD.render(text or ""))
 
     def ctx(request: Request, **kw) -> dict:
-        return {"request": request, "cfg": sched.cfg, "health": sched.health, **kw}
+        return {"request": request, "cfg": sched.cfg, "health": sched.health, "usage": sched.usage,
+                "usage_next_at": sched.usage_next_at, **kw}
 
     def ok(**kw) -> JSONResponse:
         return JSONResponse({"ok": True, **kw})
@@ -238,11 +251,13 @@ def create_app(cfg_path: Path) -> FastAPI:
     @app.get("/sse/ticks")
     async def sse_ticks(request: Request):
         async def gen():
+            def msg(v: int) -> str:  # version + when the next scheduler tick is due (the live countdown)
+                return "data: " + json.dumps({"v": v, "next": sched.next_tick_at}) + "\n\n"
             v = sched.version
-            yield f"data: {v}\n\n"
+            yield msg(v)
             while not await request.is_disconnected():
                 nv = await sched.wait_change(v, timeout=15)
-                yield f"data: {nv}\n\n" if nv != v else ": keepalive\n\n"
+                yield msg(nv) if nv != v else ": keepalive\n\n"
                 v = nv
         return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -351,6 +366,11 @@ def create_app(cfg_path: Path) -> FastAPI:
         if agent not in sched.cfg.agents:
             return fail("unknown agent")
         return await _guard(sched.unblock(project, mission, wp, agent))
+
+    @app.post("/api/usage/refresh")
+    async def api_usage_refresh():
+        sched.usage_now()
+        return ok()
 
     @app.post("/api/refresh")
     async def api_refresh():

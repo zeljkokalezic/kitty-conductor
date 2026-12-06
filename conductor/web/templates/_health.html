@@ -1,3 +1,14 @@
 {% for name, h in health.items() %}
-  <span class="pill {{ 'ok' if h.ok else 'bad' }}" title="{{ h.detail }}">{{ name }} · {{ h.detail }}</span>
+  {% set u = usage.get(name) %}
+  <span class="pill {{ 'ok' if h.ok else 'bad' }}" title="{{ h.detail }}">{{ name }} · {{ h.detail }}
+    {%- if u and u.windows %}
+    <span class="usage" title="Claude plan usage as of {{ u.at|ago }} (from {{ u.source or 'run output' }}).{% for w in u.windows %} {{ w.label }} window: {% if w.expired %}reset since this reading{% else %}{{ w.pct }}%{% if w.resets_at %}, resets {{ w.resets_at|clock }}{% endif %}{% endif %}.{% endfor %}{% if u.error %} Last check failed: {{ u.error }}{% endif %}">
+      {%- for w in u.windows %}{% if w.expired %}<span class="u stale">{{ w.label }} reset</span>{% else %}<span class="u {{ w.level }}"><i style="width: {{ [w.pct, 100]|min }}%"></i>{{ w.label }} {{ w.pct }}%</span>{% endif %}{% endfor -%}
+      <span class="muted {{ 'warn-text' if u.error }}" title="Reading taken {{ u.at|ago }}{% if u.error %}; last check failed: {{ u.error }}{% endif %}"><span class="countdown" data-until="{{ usage_next_at|int }}">…</span></span>
+    </span>
+    {%- endif %}
+    {%- if u is not none %}
+    <form data-api action="/api/usage/refresh" class="usage-refresh"><button title="Check Claude usage now">↻</button></form>
+    {%- endif %}
+  </span>
 {% endfor %}
