@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
   role TEXT NOT NULL,              -- implement | review
-  kind TEXT NOT NULL DEFAULT 'primary',   -- primary | nudge | adopt
+  kind TEXT NOT NULL DEFAULT 'primary',   -- primary | rework | nudge | adopt | chat
   parent_id INTEGER,
   agent TEXT NOT NULL,
   status TEXT NOT NULL,            -- running | succeeded | failed | killed | lost
@@ -44,6 +44,22 @@ CREATE TABLE IF NOT EXISTS wp_allowance (
   project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
   forgiven INTEGER NOT NULL,       -- rejections forgiven by an Unblock
   PRIMARY KEY (project, mission, wp)
+);
+CREATE TABLE IF NOT EXISTS messages (       -- what you typed to an agent from the dashboard
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | sent | failed
+  run_id INTEGER, error TEXT,
+  created_at REAL NOT NULL, sent_at REAL
+);
+CREATE TABLE IF NOT EXISTS services (       -- long-running processes (dev servers) started for an agent
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  run_id INTEGER, name TEXT NOT NULL, cmd TEXT NOT NULL, cwd TEXT NOT NULL,
+  pid INTEGER, log_path TEXT, url TEXT,
+  status TEXT NOT NULL DEFAULT 'running',   -- running | stopped | exited
+  started_at REAL NOT NULL, ended_at REAL
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,6 +221,51 @@ class State:
         self._x("INSERT OR REPLACE INTO wp_allowance VALUES (?,?,?,?)", (project, mission, wp, count))
 
     # ---- activity feed -----------------------------------------------------
+    # ---- messages to agents -------------------------------------------------
+    def add_message(self, project: str, mission: str, wp: str, text: str) -> int:
+        return self._x("INSERT INTO messages (project, mission, wp, text, created_at) VALUES (?,?,?,?,?)",
+                       (project, mission, wp, text, time.time()))
+
+    def messages(self, *, project: str | None = None, mission: str | None = None, wp: str | None = None,
+                 status: str | None = None, limit: int = 50) -> list[dict]:
+        where, args = [], []
+        for col, val in (("project", project), ("mission", mission), ("wp", wp), ("status", status)):
+            if val is not None:
+                where.append(f"{col} = ?")
+                args.append(val)
+        sql = "SELECT * FROM messages" + (" WHERE " + " AND ".join(where) if where else "")
+        return [dict(r) for r in self._q(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))]
+
+    def update_message(self, msg_id: int, **f) -> None:
+        sets = ", ".join(f"{k} = ?" for k in f)
+        self._x(f"UPDATE messages SET {sets} WHERE id = ?", (*f.values(), msg_id))
+
+    # ---- services ------------------------------------------------------------
+    def add_service(self, **f) -> int:
+        f.setdefault("started_at", time.time())
+        cols = ", ".join(f)
+        return self._x(f"INSERT INTO services ({cols}) VALUES ({', '.join('?' * len(f))})", tuple(f.values()))
+
+    def services(self, *, project: str | None = None, mission: str | None = None, wp: str | None = None,
+                 running: bool | None = None, limit: int = 50) -> list[dict]:
+        where, args = [], []
+        for col, val in (("project", project), ("mission", mission), ("wp", wp)):
+            if val is not None:
+                where.append(f"{col} = ?")
+                args.append(val)
+        if running is not None:
+            where.append("status = 'running'" if running else "status != 'running'")
+        sql = "SELECT * FROM services" + (" WHERE " + " AND ".join(where) if where else "")
+        return [dict(r) for r in self._q(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))]
+
+    def service(self, sid: int) -> dict | None:
+        rows = self._q("SELECT * FROM services WHERE id = ?", (sid,))
+        return dict(rows[0]) if rows else None
+
+    def update_service(self, sid: int, **f) -> None:
+        sets = ", ".join(f"{k} = ?" for k in f)
+        self._x(f"UPDATE services SET {sets} WHERE id = ?", (*f.values(), sid))
+
     def log(self, message: str, *, level: str = "info", project: str | None = None,
             mission: str | None = None, wp: str | None = None) -> None:
         self._x("INSERT INTO events (at, level, project, mission, wp, message) VALUES (?,?,?,?,?,?)",

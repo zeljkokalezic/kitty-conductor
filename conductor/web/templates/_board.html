@@ -44,7 +44,8 @@ spec-kitty merge --mission {{ mission }}</pre>
           {% if w.cycles %}<span class="badge {{ 'warn' if w.cycles - w.forgiven >= cfg.limits.max_review_cycles - 1 }}">{{ w.cycles }} rejection{{ 's' if w.cycles > 1 }}</span>{% endif %}
           {% if c.external %}<span class="badge">external</span>{% endif %}
         </div>
-        {% if c.flag %}<div class="flag">⚑ {{ c.flag.reason }}</div>{% endif %}
+        {% if c.flag %}<div class="flag">⚑ {{ c.flag.reason }}
+          {% if c.runs %}<a class="reply" href="/m/{{ project }}/{{ mission }}/wp/{{ w.wp_id }}#chat">Reply to agent →</a>{% endif %}</div>{% endif %}
         {% if run %}
           <div class="run-line">
             <a href="/runs/{{ run.id }}">#{{ run.id }}</a>

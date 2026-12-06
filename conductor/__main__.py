@@ -1,4 +1,5 @@
-"""kitty-conductor serve --config conductor.yaml"""
+"""kitty-conductor serve --config conductor.yaml
+kitty-conductor service start|logs|wait|stop|list   (used by agents inside a conductor run)"""
 
 from __future__ import annotations
 
@@ -21,7 +22,22 @@ def main() -> None:
     s.add_argument("--config", default="conductor.yaml", type=Path)
     s.add_argument("--host")
     s.add_argument("--port", type=int)
+    v = sub.add_parser("service", help="long-running processes for the current agent run (dev servers)")
+    vs = v.add_subparsers(dest="action", required=True)
+    st = vs.add_parser("start", help="start a command detached, e.g. `service start -- npm run dev`")
+    st.add_argument("--name")
+    st.add_argument("command", nargs=argparse.REMAINDER)
+    for name in ("logs", "wait", "stop"):
+        x = vs.add_parser(name)
+        x.add_argument("id", type=int)
+        x.add_argument("--lines", type=int, default=40)
+        if name == "wait":
+            x.add_argument("--timeout", type=int, default=900, help="seconds to wait for it to exit")
+    vs.add_parser("list")
     args = ap.parse_args()
+    if args.cmd == "service":
+        from .service_cli import run
+        sys.exit(run(args))
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # Strata health probe runs every tick

@@ -1,0 +1,29 @@
+{% if services %}
+<div class="services">
+  {% for svc in services %}
+  <div class="svc {{ svc.status }}">
+    <span class="dot"></span>
+    <b>{{ svc.name }}</b> <span class="mono muted">{{ svc.cmd }}</span>
+    <span class="status">{{ svc.status }}</span>
+    {% if svc.url and svc.status == 'running' %}<a href="{{ svc.url }}" target="_blank" rel="noopener">{{ svc.url }} ↗</a>{% endif %}
+    {% if svc.status == 'running' %}
+    <form data-api action="/api/services/{{ svc.id }}/stop" class="inline"><button class="ghost small">Stop</button></form>
+    {% endif %}
+    {% if svc.log_tail %}
+    <details data-key="svc-log-{{ svc.id }}"><summary class="muted small">log</summary><pre class="svc-log">{{ svc.log_tail }}</pre></details>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% set pending = messages|selectattr('status', 'equalto', 'pending')|list %}
+{% set failed = messages|selectattr('status', 'equalto', 'failed')|list %}
+{% if flag and flag.reason and 'waiting for you' in flag.reason %}
+  <div class="chat-note waiting">The agent replied and is waiting for you. Its reply is the last message in the transcript above.</div>
+{% endif %}
+{% for m in pending %}
+  <div class="chat-note">Queued{{ ' (sent when the current run ends)' if agent_busy }}: <span class="pre-wrap">{{ m.text }}</span></div>
+{% endfor %}
+{% for m in failed[-2:] %}
+  <div class="chat-note bad">Not delivered: {{ m.error }}</div>
+{% endfor %}

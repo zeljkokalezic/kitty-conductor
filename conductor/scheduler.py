@@ -21,10 +21,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import health, usage
-from .agents import FINISH, NUDGE_PROMPT, ClaudeAdapter, Sandbox
+from .agents import CHAT_PROMPT, FINISH, NUDGE_PROMPT, SERVICE_BIN, ClaudeAdapter, Sandbox
 from .config import Config
 from .kitty import Kitty, KittyError
 from .runner import Runner
+from .services import Services
 from .state import Run, State
 
 log = logging.getLogger("conductor")
@@ -32,6 +33,7 @@ log = logging.getLogger("conductor")
 ACTOR = "kitty-conductor"
 DONE_LANES = {"approved", "done", "canceled"}
 NEEDS_HUMAN = "needs_human"
+CHAT_WAITING = "the agent replied and is waiting for you (see its last message)"
 # Where a run should have left the WP. A run that ended with the WP still in its starting lane gets nudged.
 HANDED_ON = {"implement": {"for_review", "in_review", "approved", "done", "blocked", "canceled"},
              "review": {"approved", "done", "planned", "in_progress", "blocked", "canceled"}}
@@ -147,6 +149,9 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                     actions.append(Action("block", w.wp_id, reason=f"{w.cycles} review rejections (limit {limit})"))
                     continue
                 kind, agent = "rework", cfg.routing.implement
+            elif run.kind == "chat":
+                actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+                continue
             else:
                 act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
                 if act.kind != "nudge":
@@ -161,13 +166,18 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         elif w.lane == "in_review":
             if run is None or run.role != "review":
                 continue  # someone else is reviewing
+            if run.kind == "chat":
+                actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+                continue
             act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
             if act.kind != "nudge":
                 actions.append(act)
                 continue
             kind, agent = "nudge", run.agent
         elif w.lane == "blocked":
-            if run is not None:  # our agent gave up and moved it to blocked
+            if run is not None and run.kind == "chat":
+                actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+            elif run is not None:  # our agent gave up and moved it to blocked
                 actions.append(Action("flag", w.wp_id, reason=f"{run.agent} moved {w.wp_id} to blocked: "
                                                                f"{_one_line(run.summary, 300) or 'no reason given'}"))
             continue
@@ -192,6 +202,7 @@ class Scheduler:
         self.state = state
         self.kitty = kitty
         self.runner = runner
+        self.services = Services(state, cfg.data_dir)
         self.snapshots: dict[tuple[str, str], Snapshot] = {}
         self.missions: dict[str, list[dict]] = {}
         self._missions_at = 0.0
@@ -372,8 +383,10 @@ class Scheduler:
                 r = self.state.run(rid)
             if r:
                 await self._log_ended(r)
+        await asyncio.to_thread(self.services.refresh)
         await self.refresh_health()
         await self.refresh_missions()
+        await self.deliver_messages()
         keys = [(p, m["mission_slug"]) for p, ms in self.missions.items() for m in ms]
         await asyncio.gather(*(self.snapshot(p, m) for p, m in keys))
         for p, m in keys:
@@ -394,14 +407,22 @@ class Scheduler:
         self.state.update_run(r.id, outcome=out)
         cost = f", ${r.cost_usd:.2f}" if r.cost_usd else ""
         ok = r.status == "succeeded" and lane in HANDED_ON[r.role]
-        self.state.log(f"run #{r.id} {r.role} by {r.agent} {r.status} → {r.wp} is {lane}{cost}",
-                       level="info" if ok else "warn", project=r.project, mission=r.mission, wp=r.wp)
+        if r.kind == "chat":
+            self.state.log(f"{r.agent} replied (run {r.id}, {r.status}) → {r.wp} is {lane}{cost}",
+                           project=r.project, mission=r.mission, wp=r.wp)
+        else:
+            self.state.log(f"run {r.id} {r.role} by {r.agent} {r.status} → {r.wp} is {lane}{cost}",
+                           level="info" if ok else "warn", project=r.project, mission=r.mission, wp=r.wp)
         if ok and r.status == "succeeded":
             what = {"for_review": "implementation handed to review", "approved": "review: approved",
                     "planned": "review: changes requested", "in_progress": "review: changes requested",
                     "blocked": "moved to blocked"}.get(lane, f"left the WP in {lane}")
             await self.history(r.project, r.mission, r.wp, r.agent,
                                f"Kitty Conductor run #{r.id} ({r.kind} {r.role}): {what}. {_one_line(r.summary, 700)}")
+        if lane in ("approved", "done", "canceled"):
+            n = await asyncio.to_thread(self.services.stop_for_wp, r.project, r.mission, r.wp)
+            if n:
+                self.state.log(f"stopped {n} service(s): {r.wp} is {lane}", project=r.project, mission=r.mission, wp=r.wp)
         if r.role == "implement" and lane in ("approved", "done"):
             # Allowlists are globs, so a determined agent could word its way past them: check the outcome.
             self.flag(r.project, r.mission, r.wp, f"implementer {r.agent} moved its own WP to {lane} (run #{r.id}); "
@@ -447,6 +468,69 @@ class Scheduler:
         elif act.kind == "nudge":
             await self.nudge(project, mission, act.wp, act.run_id, act.reason)
         self.invalidate(project, mission)
+
+    # ---- messages from the dashboard ----------------------------------------
+    async def deliver_messages(self) -> None:
+        """Send queued dashboard messages by resuming the WP's latest agent session. A message to a busy
+        agent waits until its run ends."""
+        pending = self.state.messages(status="pending", limit=100)
+        for key in dict.fromkeys((m["project"], m["mission"], m["wp"]) for m in reversed(pending)):
+            if key in self.dispatching:
+                continue
+            cur = self.state.current_run(*key)
+            if cur and cur.active:
+                continue
+            self.dispatching.add(key)
+            try:
+                await self._deliver(*key, [m for m in reversed(pending) if (m["project"], m["mission"], m["wp"]) == key])
+            except Exception as e:  # never let one bad delivery stop the loop
+                log.exception("message delivery failed")
+                for m in pending:
+                    if (m["project"], m["mission"], m["wp"]) == key:
+                        self.state.update_message(m["id"], status="failed", error=str(e)[:300])
+            finally:
+                self.dispatching.discard(key)
+
+    async def _deliver(self, project: str, mission: str, wp: str, msgs: list[dict]) -> None:
+        def fail(err: str) -> None:
+            for m in msgs:
+                self.state.update_message(m["id"], status="failed", error=err)
+            self.state.log(f"message not delivered: {err}", level="warn", project=project, mission=mission, wp=wp)
+
+        parent = next((r for r in self.state.runs(project=project, mission=mission, wp=wp, limit=50)
+                       if r.session_id and r.workspace), None)
+        if not parent:
+            return fail("no agent session for this WP yet: dispatch an agent first")
+        h = self.health.get(parent.agent)
+        if h and not h.ok:
+            return  # stays pending until the agent is ready again
+        self.invalidate(project, mission)
+        snap = await self.snapshot(project, mission)
+        lane = next((w.lane for w in snap.wps if w.wp_id == wp), None)
+        if lane == "blocked" and parent.role == "implement":
+            # spec-kitty allows blocked -> in_progress only; the agent hands on from there when you're done.
+            try:
+                await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, parent.agent,
+                                  self.policy(parent.agent), "Kitty Conductor: owner is working with the agent")
+            except KittyError as e:
+                return fail(f"could not reopen the blocked WP ({e.code}): {e.message[:200]}")
+            self.invalidate(project, mission)
+        self.state.clear_flag(project, mission, wp)
+        text = "\n\n".join(m["text"] for m in msgs)
+        run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind="chat",
+                                    parent_id=parent.id, agent=parent.agent, session_id=parent.session_id,
+                                    workspace=parent.workspace, prompt_file=parent.prompt_file,
+                                    meta={**parent.info, "message": text})
+        ok = self._launch(run_id, self.adapter(parent.agent).resume(
+            parent.role, CHAT_PROMPT.format(message=text, service=SERVICE_BIN), Path(parent.workspace),
+            parent.session_id, self.sandbox(project, mission, run_id)))
+        for m in msgs:
+            self.state.update_message(m["id"], status="sent" if ok else "failed", run_id=run_id, sent_at=time.time())
+        self.state.log(f"you → {parent.agent} (run {run_id}): {_one_line(text, 160)}",
+                       project=project, mission=mission, wp=wp)
+        await self.history(project, mission, wp, "owner", f"Owner to {parent.agent} via the Kitty Conductor "
+                                                          f"dashboard (run {run_id}): {_one_line(text, 600)}")
+        await self.bump()
 
     # ---- activity log --------------------------------------------------------
     async def history(self, project: str, mission: str, wp: str, agent: str, note: str) -> None:
@@ -519,6 +603,8 @@ class Scheduler:
 
     # ---- dispatch ------------------------------------------------------------
     def _launch(self, run_id: int, launch) -> bool:
+        # Lets the agent reach this conductor (`kitty-conductor service start ...`).
+        launch.env = {**(launch.env or {}), "KITTY_CONDUCTOR_URL": f"http://127.0.0.1:{self.cfg.port}"}
         try:
             self.runner.start(run_id, launch)
             return True

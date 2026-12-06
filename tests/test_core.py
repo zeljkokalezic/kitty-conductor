@@ -300,3 +300,72 @@ def test_notes_never_carry_issue_like_refs(monkeypatch, tmp_path):
                         subprocess.CompletedProcess(argv, 0, "", ""))
     Kitty().add_history(tmp_path, "m", "WP03", "claude", "Kitty Conductor run #13: approved")
     assert "Kitty Conductor run 13: approved" in seen["argv"]
+
+
+def test_chat_run_waits_for_the_human(cfg):
+    from conductor.scheduler import CHAT_WAITING
+    chat = run(kind="chat")
+    for lane in ("in_progress", "blocked"):
+        acts = decide(snap(WPInfo("WP05", lane, [])), {"WP05": chat}, {}, {}, cfg, CAP, OK, set())
+        assert [(a.kind, a.reason) for a in acts] == [("flag", CHAT_WAITING)]  # no nudge, no fallback submit
+    # the agent handed on after the chat: business as usual
+    assert d(cfg, snap(WPInfo("WP05", "for_review", [])), {"WP05": chat}) == [("review", "WP05", "claude")]
+
+
+def test_service_commands_are_allowlisted():
+    from conductor.services import allowed, find_url
+    pats = ["npm run dev*", "npx vite*"]
+    assert allowed("npm run dev", pats) and allowed("npx vite preview --port 4173", pats)
+    assert not allowed("npm run dev; rm -rf ~", pats) and not allowed("bash -c 'npm run dev'", pats)
+    assert not allowed("npm run dev && curl x", pats) and not allowed("npm run dev $(id)", pats)
+
+
+def test_service_url_from_log(tmp_path):
+    from conductor.services import find_url
+    log = tmp_path / "1.log"
+    log.write_text("\x1b[32m  VITE v6  ready\x1b[0m\n  ➜  Local:   \x1b[36mhttp://localhost:5173/\x1b[0m\n")
+    assert find_url(log) == "http://localhost:5173/"
+    log.write_text("Serving HTTP on 0.0.0.0 port 4311 (http://0.0.0.0:4311/) ...\n")
+    assert find_url(log) == "http://localhost:4311/"
+
+
+def test_message_resumes_agent_session_and_reopens_blocked_wp(tmp_path, cfg):
+    import asyncio
+    from conductor.health import Health
+    from conductor.kitty import Kitty
+    from conductor.runner import Runner
+    from conductor.scheduler import Scheduler
+    cfg.data_dir = tmp_path / "data"
+    st = State(tmp_path / "db")
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
+    sch.health = {"strata": Health(True, "ok"), "claude": Health(True, "ok")}
+    prev = st.add_run(project="p", mission="m", wp="WP05", role="implement", agent="strata",
+                      session_id="sess-1", workspace=str(tmp_path))
+    st.update_run(prev, status="succeeded")
+    st.set_flag("p", "m", "WP05", "needs_human", "strata moved WP05 to blocked: owner bench")
+    calls, launched = [], []
+
+    async def fake_snapshot(project, mission):
+        return snap(WPInfo("WP05", "blocked", []))
+    sch.snapshot = fake_snapshot
+    sch.project_path = lambda project: tmp_path
+    sch.kitty.resume_blocked = lambda *a: calls.append(("resume_blocked", a[2], a[3])) or {}
+    sch.kitty.add_history = lambda *a: calls.append(("history", a[4]))
+    sch._launch = lambda run_id, launch: launched.append(launch) or True
+    st.add_message("p", "m", "WP05", "start the dev server")
+    st.add_message("p", "m", "WP05", "then wait for my playtest")
+    asyncio.run(sch.deliver_messages())
+
+    assert ("resume_blocked", "WP05", "strata") in calls  # blocked -> in_progress for the implementer
+    assert "WP05" not in st.flags("p", "m")
+    chat = st.latest_run("p", "m", "WP05")
+    assert chat.kind == "chat" and chat.session_id == "sess-1" and chat.parent_id == prev
+    argv = launched[0].argv
+    assert argv[argv.index("--resume") + 1] == "sess-1"
+    assert "start the dev server" in launched[0].stdin and "then wait for my playtest" in launched[0].stdin
+    assert all(m["status"] == "sent" for m in st.messages(wp="WP05"))
+    # a busy agent: the message waits
+    st.update_run(chat.id, status="running")
+    st.add_message("p", "m", "WP05", "done")
+    asyncio.run(sch.deliver_messages())
+    assert [m["status"] for m in st.messages(wp="WP05")][0] == "pending"

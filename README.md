@@ -45,6 +45,24 @@ for_review ─action review─▶ in_review ─agent: move-task─▶ approved
                                          └─ review-feedback-N.md ─▶ planned ─▶ rework (fix-mode prompt)
 ```
 
+## Talking to an agent
+Some stops need a person: a playtest, a benchmark on real hardware, a judgment call. The message box on
+the WP detail page (or **Reply to agent →** on a flagged card) sends your text to that WP's agent by
+**resuming its own session**, so it keeps its full context.
+- A message to a busy agent is queued and delivered when its current run ends.
+- A blocked WP is reopened (`blocked → in_progress`) when you message its implementer, so the agent can
+  hand it on once you say you're done.
+- When the agent replies without handing the WP on, the conductor doesn't nudge it. The WP is flagged
+  *waiting for you* until you answer.
+- Your messages are also written to the WP's Activity Log.
+
+**Services.** A headless agent can't keep a process alive. So for a dev server, preview or benchmark, it
+runs `kitty-conductor service start -- npm run dev`, and the conductor runs the command in the WP's
+worktree. The WP page shows it with its URL, its log and a **Stop** button.
+- Only commands matching `permissions.service_commands` are accepted, and shell operators are refused.
+- Only an active agent run can start one.
+- Services stop by themselves once the WP is approved.
+
 ## Safety rails
 - **Review cycles.** After `max_review_cycles` rejections, the WP is moved to `blocked` and flagged
   for you. Unblocking it gives it a fresh budget.

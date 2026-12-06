@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,7 +30,23 @@ SYSTEM_NOTE = (
     "Mission docs under kitty-specs/ are read-only for you except through spec-kitty commands; reviewers "
     "write their feedback file (review-feedback-N.md) with the Write tool, not a shell redirect. "
     "Prefer simple commands: each part of a compound command (;, &&, |) must be on the allowlist, and "
-    "commands that write through $VARIABLES are refused."
+    "commands that write through $VARIABLES are refused. "
+    "A refused command is not evidence: if you could not check something, say you could not check it, "
+    "never report what you guessed the result would be. "
+    "Long-running processes (dev servers, previews, benchmarks) die with your session, so never start them "
+    "yourself; run `{service} start -- <command>` instead (e.g. `{service} start -- npm run dev`). The "
+    "conductor keeps it running, shows it to the human, and prints its URL and log. "
+    "`{service} logs <id>`, `{service} wait <id>` (until it exits) and `{service} stop <id>` work too."
+)
+
+SERVICE_BIN = str(Path(sys.executable).parent / "kitty-conductor") + " service"
+
+CHAT_PROMPT = (
+    "Message from the human, typed into the Kitty Conductor dashboard:\n\n{message}\n\n"
+    "---\nDo what they ask and reply briefly; they read your final message on the dashboard and can answer it. "
+    "Start servers and other long-running processes with `{service} start -- <command>` so they stay up while "
+    "the human uses them. If the human confirms the work is complete, finish the work package as usual "
+    "(mark-status, then move-task). If you need more from them, end your reply with your question."
 )
 
 REVIEW_NOTE = (
@@ -77,7 +94,7 @@ class ClaudeAdapter:
         self.perms = perms
 
     def _common(self, role: str, sb: Sandbox | None) -> list[str]:
-        note = SYSTEM_NOTE + (" " + REVIEW_NOTE if role == "review" else "")
+        note = SYSTEM_NOTE.format(service=SERVICE_BIN) + (" " + REVIEW_NOTE if role == "review" else "")
         if sb:
             note += f" Scratch directory for this run (read/write; use this literal path, not /tmp): {sb.scratch}"
         # Reviewers run in default mode: any edit not explicitly allowed below is refused (no human to ask).
@@ -88,6 +105,7 @@ class ClaudeAdapter:
             args += ["--model", self.cfg.model]
         args += self.cfg.extra_args
         allow = list(self.perms.review_allowed_tools if role == "review" else self.perms.allowed_tools)
+        allow.append(f"Bash({SERVICE_BIN} *)")
         deny: list[str] = ["NotebookEdit"] if role == "review" else []
         if sb:  # "//" = absolute path in Claude Code permission rules
             for d in [*sb.read_only, sb.scratch]:

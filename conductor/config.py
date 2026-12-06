@@ -36,6 +36,10 @@ class Permissions(BaseModel):
     permission_mode: str = "acceptEdits"
     allowed_tools: list[str] = Field(default_factory=list)         # implementer
     review_allowed_tools: list[str] = Field(default_factory=list)  # reviewer (Edit/Write always denied)
+    # Long-running commands an agent may start through `kitty-conductor service start` (glob patterns).
+    # The conductor runs them detached and shows them on the dashboard; agents can't keep a process alive.
+    service_commands: list[str] = Field(default_factory=lambda: [
+        "npm run dev*", "npm run preview*", "npm run bench*", "npx vite*"])
 
 
 class Policy(BaseModel):

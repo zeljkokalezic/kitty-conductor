@@ -87,6 +87,7 @@ document.addEventListener("submit", async (e) => {
     const r = await fetch(f.action, { method: "POST", body: new FormData(f) });
     const j = await r.json().catch(() => ({ ok: false, error: r.statusText }));
     if (!j.ok) toast(j.error || "failed");
+    else if (f.hasAttribute("data-reset")) f.reset();
   } catch (err) {
     toast(String(err));
   }
@@ -167,3 +168,12 @@ function paintCountdowns() {
 paintCountdowns();
 setInterval(paintCountdowns, 1000);
 document.addEventListener("refreshed", paintCountdowns);
+
+// Composer: Ctrl/Cmd+Enter sends.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.matches?.(".composer textarea")) {
+    e.preventDefault();
+    e.target.form.requestSubmit();
+  }
+});
+if (location.hash === "#chat") document.querySelector(".composer textarea")?.focus();

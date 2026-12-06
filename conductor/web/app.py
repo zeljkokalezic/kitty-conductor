@@ -20,6 +20,7 @@ from ..agents import render_event
 from ..kitty import Kitty, KittyError
 from ..runner import Runner
 from ..scheduler import Scheduler
+from .. import services as services_mod
 from ..state import State
 
 HERE = Path(__file__).parent
@@ -173,6 +174,22 @@ def create_app(cfg_path: Path) -> FastAPI:
         detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
         return tpl.TemplateResponse(request, "_wp_body.html", ctx(request, detail=detail))
 
+    def chat_ctx(project: str, mission: str, wp: str) -> dict:
+        svcs = state.services(project=project, mission=mission, wp=wp, limit=10)
+        for svc in svcs:
+            svc["log_tail"] = services_mod.tail(svc["log_path"], 30) if svc["log_path"] else ""
+        cur = state.current_run(project, mission, wp)
+        return {"messages": list(reversed(state.messages(project=project, mission=mission, wp=wp, limit=20))),
+                "services": svcs, "agent_busy": bool(cur and cur.active), "has_session": bool(cur),
+                "flag": state.flags(project, mission).get(wp)}
+
+    @app.get("/p/wp/{project}/{mission}/{wp}/chat", response_class=HTMLResponse)
+    async def p_wp_chat(request: Request, project: str, mission: str, wp: str):
+        """Talk to the WP's agent, and the services it started."""
+        await wp_or_404(project, mission, wp)
+        return tpl.TemplateResponse(request, "_wp_chat.html", ctx(
+            request, project=project, mission=mission, wp=wp, **chat_ctx(project, mission, wp)))
+
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
     async def run_page(request: Request, run_id: int):
         run = state.run(run_id)
@@ -270,6 +287,8 @@ def create_app(cfg_path: Path) -> FastAPI:
 
         async def gen():
             pos, buf = 0, ""
+            if run.kind == "chat" and run.info.get("message"):
+                yield f"data: {json.dumps({'kind': 'human', 'text': run.info['message']})}\n\n"
             while not await request.is_disconnected():
                 if path.exists():
                     with path.open("r", errors="replace") as fh:
@@ -371,6 +390,68 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def api_usage_refresh():
         sched.usage_now()
         return ok()
+
+    @app.post("/api/message")
+    async def api_message(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
+                          text: str = Form(...)):
+        _check(project)
+        text = text.strip()
+        if not text:
+            return fail("empty message")
+        if not state.runs(project=project, mission=mission, wp=wp, limit=1):
+            return fail("no agent has worked on this WP yet: dispatch one first")
+        state.add_message(project, mission, wp, text[:20000])
+        asyncio.create_task(sched.deliver_messages())  # right away if the agent is idle
+        await sched.bump()
+        return ok()
+
+    def _run_from_header(request: Request):
+        rid = request.headers.get("X-Conductor-Run")
+        run = state.run(int(rid)) if rid and rid.isdigit() else None
+        if not run or not run.active:
+            raise HTTPException(403, "only an active agent run may manage services")
+        return run
+
+    @app.post("/api/services/start")
+    async def api_service_start(request: Request):
+        run = _run_from_header(request)
+        body = await request.json()
+        cmd, cwd = str(body.get("cmd") or "").strip(), Path(str(body.get("cwd") or run.workspace)).resolve()
+        ws = Path(run.workspace).resolve()
+        if cwd != ws and ws not in cwd.parents:
+            return fail(f"services run inside the WP's workspace ({ws})")
+        if not services_mod.allowed(cmd, sched.cfg.permissions.service_commands):
+            return fail(f"`{cmd}` is not an allowed service command (allowed: "
+                        f"{', '.join(sched.cfg.permissions.service_commands)})")
+        svc = await asyncio.to_thread(sched.services.start, project=run.project, mission=run.mission, wp=run.wp,
+                                      run_id=run.id, cmd=cmd, cwd=str(cwd), name=body.get("name"))
+        state.log(f"{run.agent} started service {svc['id']}: {cmd}", project=run.project, mission=run.mission,
+                  wp=run.wp)
+        await sched.bump()
+        return ok(service=svc)
+
+    @app.get("/api/services")
+    async def api_services(request: Request):
+        run = _run_from_header(request)
+        return ok(services=state.services(project=run.project, mission=run.mission, wp=run.wp))
+
+    @app.get("/api/services/{sid}")
+    async def api_service(sid: int, lines: int = 40):
+        await asyncio.to_thread(sched.services.refresh)
+        svc = state.service(sid)
+        if not svc:
+            return fail("no such service", 404)
+        return ok(service=svc, log=services_mod.tail(svc["log_path"], lines) if svc["log_path"] else "")
+
+    @app.post("/api/services/{sid}/stop")
+    async def api_service_stop(sid: int):
+        svc = state.service(sid)
+        if not svc:
+            return fail("no such service", 404)
+        await asyncio.to_thread(sched.services.stop, sid)
+        state.log(f"stopped service {sid}: {svc['cmd']}", project=svc["project"], mission=svc["mission"], wp=svc["wp"])
+        await sched.bump()
+        return ok(service=state.service(sid))
 
     @app.post("/api/refresh")
     async def api_refresh():

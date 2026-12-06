@@ -188,3 +188,25 @@ pre.err { color: var(--bad); }
 .pill .warn-text { color: var(--bad); }
 .live, .countdown { font-variant-numeric: tabular-nums; }
 .live { display: inline-block; min-width: 150px; }
+
+/* Talking to the agent (WP detail page) */
+.chat { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0 4px; margin-top: 12px; }
+.composer { display: flex; gap: 8px; align-items: flex-end; }
+.composer textarea { flex: 1; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); resize: vertical; min-height: 44px; }
+.chat .small, .small { font-size: 12px; }
+.chat-note { font-size: 13px; padding: 6px 8px; margin-bottom: 6px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); }
+.chat-note.waiting { border-color: var(--live); }
+.chat-note.bad { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
+.pre-wrap { white-space: pre-wrap; }
+.ev.human { border-left: 3px solid var(--live); background: var(--bg); padding: 8px 10px; white-space: pre-wrap; }
+.ev.human::before { content: "You → agent"; display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.services { margin-bottom: 8px; }
+.svc { font-size: 13px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.svc .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.svc.running .dot { background: var(--good); animation: pulse 2s ease-in-out infinite; }
+.svc .status { font-size: 11px; color: var(--muted); }
+.svc details { flex-basis: 100%; }
+.svc-log { font: 11px var(--mono); max-height: 220px; overflow: auto; background: var(--bg); padding: 6px; margin: 4px 0 0; }
+form.inline { display: inline; margin: 0; }
+button.small { font-size: 12px; padding: 2px 8px; }
+.flag .reply { display: inline-block; margin-left: 6px; font-weight: 600; }
