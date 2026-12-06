@@ -137,6 +137,7 @@ function startTranscript(runId) {
       ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40
       : window.innerHeight + window.scrollY >= document.body.scrollHeight - 40;
     tr.appendChild(div);
+    renderDiagrams(div);
     if (stick) scroller ? (scroller.scrollTop = scroller.scrollHeight) : window.scrollTo(0, document.body.scrollHeight);
   };
   const es = new EventSource(`/sse/runs/${runId}`);
@@ -201,3 +202,87 @@ document.addEventListener("keydown", (e) => {
   }
 });
 if (location.hash === "#chat") document.querySelector(".composer textarea")?.focus();
+
+// ---- Mermaid diagrams in Markdown (```mermaid blocks in specs, plans and agent messages) ----------------
+// The library (vendored, ~3.5 MB) loads only on pages that have a diagram. Rendering is "strict": no
+// scripts, no clicks, HTML labels sanitized. The source stays one click away ("source").
+let mermaidLoad = null;
+
+function loadMermaid() {
+  mermaidLoad ??= new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "/static/vendor/mermaid-11.17.2.min.js";
+    s.onload = () => {
+      const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+      mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default",
+                           fontFamily: getComputedStyle(document.body).fontFamily });
+      resolve(mermaid);
+    };
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+  return mermaidLoad;
+}
+
+async function renderDiagrams(root) {
+  const blocks = [...root.querySelectorAll("pre > code.language-mermaid")];
+  if (!blocks.length) return;
+  let m;
+  try { m = await loadMermaid(); } catch (_) { return; }  // stays a code block
+  for (const code of blocks) {
+    const pre = code.parentElement;
+    if (!pre.isConnected) continue;
+    const box = document.createElement("div");
+    box.className = "diagram";
+    const fig = document.createElement("div");
+    fig.className = "mermaid";
+    fig.textContent = code.textContent;
+    const src = document.createElement("details");
+    src.innerHTML = "<summary>source</summary>";
+    src.appendChild(pre.cloneNode(true));
+    box.append(fig, src);
+    pre.replaceWith(box);
+    try {
+      await m.run({ nodes: [fig] });
+      // Fit the pane, but never below 60% of natural size (labels stay readable): wider diagrams scroll
+      // sideways. Click toggles full size.
+      const svg = fig.querySelector("svg"), vb = svg?.viewBox?.baseVal;
+      if (vb?.width) {
+        svg.removeAttribute("width");
+        svg.style.maxWidth = "none";
+        const fit = () => Math.min(vb.width, Math.max(box.clientWidth - 18, vb.width * 0.6));
+        svg.style.width = `${Math.ceil(fit())}px`;
+        fig.title = "Click to view full page";
+        fig.addEventListener("click", () => openDiagram(svg));
+      }
+    } catch (err) {
+      fig.className = "diagram-error";
+      fig.textContent = "Diagram could not be drawn: " + (err?.message || err);
+      src.open = true;
+    }
+  }
+}
+
+// Full-page overlay: the diagram as large as the window allows (never above 2x), scrolling if it's bigger.
+// Esc, the × or a click on the backdrop closes it.
+function openDiagram(svg) {
+  const vb = svg.viewBox.baseVal;
+  const ov = document.createElement("div");
+  ov.className = "diagram-overlay";
+  ov.innerHTML = '<button class="close" title="Close (Esc)">×</button><div class="stage"></div>';
+  const copy = svg.cloneNode(true);
+  const stage = ov.querySelector(".stage");
+  stage.appendChild(copy);
+  const scale = Math.min(2, (innerWidth - 80) / vb.width, (innerHeight - 80) / vb.height);
+  const fitScale = Math.max(scale, 0.6);
+  copy.style.width = `${Math.round(vb.width * fitScale)}px`;
+  copy.style.maxWidth = "none";
+  const close = () => { ov.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  ov.addEventListener("click", (e) => { if (e.target === ov || e.target.closest(".close")) close(); });
+  document.addEventListener("keydown", onKey);
+  document.body.appendChild(ov);
+}
+
+document.addEventListener("refreshed", (e) => renderDiagrams(e.target));
+renderDiagrams(document);

@@ -269,3 +269,17 @@ button.small { font-size: 12px; padding: 2px 8px; }
 .decision .sent { display: flex; gap: 8px; align-items: center; margin: 8px 0 2px; color: var(--muted); }
 .spinner { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid #e0a526; border-top-color: transparent; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Mermaid diagrams */
+.diagram { margin: 8px 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow-x: auto; }
+.diagram .mermaid { cursor: zoom-in; }
+.diagram .mermaid svg { height: auto; display: block; margin: 0 auto; }
+.diagram details summary { font-size: 11px; color: var(--muted); cursor: pointer; }
+.diagram-error { color: var(--bad); font-size: 12px; }
+.diagram-overlay { position: fixed; inset: 0; z-index: 1000; background: color-mix(in srgb, var(--bg) 92%, transparent);
+  backdrop-filter: blur(2px); display: flex; overflow: auto; padding: 40px; cursor: zoom-out; }
+.diagram-overlay .stage { margin: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 16px; cursor: default; box-shadow: 0 8px 40px rgba(0,0,0,.25); }
+.diagram-overlay .stage svg { display: block; height: auto; }
+.diagram-overlay .close { position: fixed; top: 12px; right: 16px; font-size: 22px; line-height: 1; padding: 4px 12px;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
