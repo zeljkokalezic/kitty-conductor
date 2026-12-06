@@ -8,6 +8,7 @@ WP loop (`scheduler.decide`). `next_phase()` is pure, like `decide()`, and is un
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 PHASES = ("specify", "plan", "tasks", "analyze", "build", "accept", "merge", "mission-review", "retrospective")
@@ -42,6 +43,20 @@ COMMAND = {
                       "does), then summarize process issues, recurring blockers and follow-up work, keeping product "
                       "bugs and process improvements separate."),
 }
+
+
+_PLACEHOLDER_TITLE = re.compile(r"^#\s.*\[[A-Z][A-Z0-9 _-]{2,}\]", re.M)
+
+
+def written(path) -> bool:
+    """The artifact exists and is more than spec-kitty's blank template (whose title is still a placeholder
+    like `# Mission Specification: [MISSION NAME]`): specify and plan scaffold their file before writing it."""
+    try:
+        head = path.read_text(errors="replace")[:4000]
+    except OSError:
+        return False
+    title = next((ln for ln in head.splitlines() if ln.startswith("# ")), "")
+    return not _PLACEHOLDER_TITLE.match(title)
 
 
 @dataclass

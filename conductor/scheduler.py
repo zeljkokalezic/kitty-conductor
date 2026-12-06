@@ -487,7 +487,7 @@ class Scheduler:
         lanes = [] if snap.error else [w.lane for w in snap.wps]
         meta = self.kitty.meta(path, mission)
         return pl.MissionStatus(
-            spec=(mdir / "spec.md").exists(), plan=(mdir / "plan.md").exists(),
+            spec=pl.written(mdir / "spec.md"), plan=pl.written(mdir / "plan.md"),
             tasks=bool(lanes),  # finalize-tasks bootstraps WP status (design-status' own signal)
             analysis=(mdir / "analysis-report.md").exists(),
             wps_total=len(lanes), wps_approved=sum(1 for l in lanes if l in ("approved", "done")),

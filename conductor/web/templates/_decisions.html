@@ -1,0 +1,32 @@
+{% if open_decisions %}
+<h3 class="q-head">The agent is asking you</h3>
+{% for d in open_decisions %}
+  {% set to = d.origin if d.origin in ('specify','plan','tasks','analyze','accept','merge','mission-review','retrospective') else phase %}
+  <div class="decision">
+    <div class="q">{{ d.question }}</div>
+    <div class="muted small mono">Decision {{ d.decision_id }} · from {{ d.origin }}</div>
+    {% if d.sent %}
+    <div class="sent"><span class="spinner"></span> The agent is working on your reply. If it still needs an answer, the options come back here.</div>
+    {% else %}
+    <div class="opts">
+      {% for o in d.options if o != 'Other' %}
+      {% set rec = d.recommended == loop.index0 %}
+      <form data-api action="/api/message" class="inline">
+        <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+        <input type="hidden" name="wp" value="{{ to }}">
+        <input type="hidden" name="text" value="Answer to Decision Moment {{ d.decision_id }} (“{{ d.question }}”): {{ o }}">
+        <button class="opt{{ ' rec' if rec }}"><span class="letter">{{ 'ABCDEFGHIJ'[loop.index0] }}</span>{{ o }}{% if rec %} <span class="rec-tag">recommended</span>{% endif %}</button>
+      </form>
+      {% endfor %}
+    </div>
+    <form data-api data-reset action="/api/message" class="composer">
+      <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+      <input type="hidden" name="wp" value="{{ to }}">
+      <input type="hidden" name="context" value="Answer to Decision Moment {{ d.decision_id }} (“{{ d.question }}”): ">
+      <textarea name="text" rows="1" placeholder="Or answer in your own words (include anything the agent should know)"></textarea>
+      <button>Answer</button>
+    </form>
+    {% endif %}
+  </div>
+{% endfor %}
+{% endif %}

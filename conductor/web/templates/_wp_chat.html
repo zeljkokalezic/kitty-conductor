@@ -27,3 +27,4 @@
 {% for m in failed[-2:] %}
   <div class="chat-note bad">Not delivered: {{ m.error }}</div>
 {% endfor %}
+{% if decisions %}{% with open_decisions=decisions, phase=wp %}{% include "_decisions.html" %}{% endwith %}{% endif %}

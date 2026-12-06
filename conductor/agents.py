@@ -58,7 +58,8 @@ PHASE_NOTE = (
     "session runs ONE phase: {phase}. Follow the spec-kitty command or skill you were given exactly and treat its "
     "output as authoritative. The human is not watching live and there is no question UI: whenever the command "
     "tells you to ask the user (interview questions, confirmations, findings to address, verdicts only a person "
-    "can give), open a Decision Moment if the command says to, write the question with its options as your FINAL "
+    "can give), open a Decision Moment (one per question; the dashboard turns its options into answer buttons, so keep "
+    "them in step with what you ask), write the question with its options as your FINAL "
     "message, and end your turn. The human answers on the dashboard and this session is resumed with the answer. "
     "Never invent an answer, never skip a confirmation the command requires, and never start the next phase: the "
     "conductor does that. When this phase's command has fully completed (artifacts written and committed as the "
@@ -87,7 +88,11 @@ CHAT_PROMPT = (
     "---\nDo what they ask and reply briefly; they read your final message on the dashboard and can answer it. "
     "Start servers and other long-running processes with `{service} start -- <command>` so they stay up while "
     "the human uses them. If they answer a question, continue your command from there (resolve the Decision "
-    "Moment if one is open). If they confirm the work is complete, finish as your instructions say (for a work "
+    "Moment if one is open: `spec-kitty agent decision resolve`). If their message doesn't settle it (a question "
+    "back, a request for more information), leave it open; if you then re-ask with different options, cancel the "
+    "old Decision Moment and open a new one with the new options, because the dashboard shows the ledger's "
+    "options as answer buttons. Each separate question you ask needs its own Decision Moment. "
+    "If they confirm the work is complete, finish as your instructions say (for a work "
     "package: mark-status, then move-task). If you need more from them, end your reply with your question."
 )
 

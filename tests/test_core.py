@@ -559,3 +559,26 @@ def test_phase_notes_steer_around_refused_command_forms(tmp_path):
     assert str(tmp_path / "reviews") in argv
     deny = argv[argv.index("--disallowedTools") + 1:argv.index("--allowedTools")]
     assert f"Write(/{tmp_path / 'reviews'}/**)" in deny
+
+
+def test_blank_template_is_not_a_written_spec(tmp_path):
+    f = tmp_path / "spec.md"
+    assert not pl.written(f)
+    f.write_text("# Mission Specification: [MISSION NAME]\n<!-- Replace [MISSION NAME] -->\n**Created**: [DATE]\n")
+    assert not pl.written(f)
+    f.write_text("# Research Plan: [RESEARCH QUESTION]\n")
+    assert not pl.written(f)
+    f.write_text("# Mission Specification: Readable game modules\n**Created**: 2026-12-06\nSee [DATE] note.\n")
+    assert pl.written(f)
+
+
+def test_recommended_option_and_hidden_markers():
+    from conductor.web.app import recommended_option, with_html
+    opts = ["a", "b", "c", "d", "Other"]
+    assert recommended_option("I recommend **B**. It makes", opts) == 1
+    assert recommended_option("- **A.** one\n- **C.** three *(I recommend this.)*\n", opts) == 2
+    assert recommended_option("I recommend a smaller scope", opts) is None
+    assert recommended_option("I recommend **F**", opts) is None
+    html = with_html({"kind": "text", "text": "Pick one.\n\nWAITING_FOR_DISCOVERY_INPUT"})["html"]
+    assert "WAITING_FOR" not in html and "Pick one" in html
+    assert "PHASE COMPLETE" in with_html({"kind": "text", "text": "Done.\n\nPHASE COMPLETE"})["html"]

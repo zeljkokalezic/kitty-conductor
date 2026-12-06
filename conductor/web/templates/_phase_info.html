@@ -23,31 +23,8 @@
 {% endif %}
 
 {% if open_decisions %}
-<h2>Questions for you</h2>
-{% for d in open_decisions %}
-  {% set to = d.origin if d.origin in ('specify','plan','tasks','analyze','accept','merge','mission-review','retrospective') else phase %}
-  <div class="decision">
-    <div class="q">{{ d.question }}</div>
-    <div class="muted small mono">Decision {{ d.decision_id }} · from {{ d.origin }}</div>
-    <div class="opts">
-      {% for o in d.options if o != 'Other' %}
-      <form data-api action="/api/message" class="inline">
-        <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
-        <input type="hidden" name="wp" value="{{ to }}">
-        <input type="hidden" name="text" value="Answer to Decision Moment {{ d.decision_id }} (“{{ d.question }}”): {{ o }}">
-        <button class="ghost">{{ o }}</button>
-      </form>
-      {% endfor %}
-    </div>
-    <form data-api data-reset action="/api/message" class="composer">
-      <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
-      <input type="hidden" name="wp" value="{{ to }}">
-      <input type="hidden" name="context" value="Answer to Decision Moment {{ d.decision_id }} (“{{ d.question }}”): ">
-      <textarea name="text" rows="1" placeholder="Or answer in your own words (include anything the agent should know)"></textarea>
-      <button>Answer</button>
-    </form>
-  </div>
-{% endfor %}
+<div class="banner waiting"><b>{{ open_decisions|length }} question{{ 's' if open_decisions|length > 1 }} for you</b>:
+  answer {{ 'them' if open_decisions|length > 1 else 'it' }} under the agent's transcript.</div>
 {% endif %}
 
 {% if dry_run %}
@@ -63,7 +40,9 @@
 <h2>{{ artifact_name }}</h2>
 <div class="muted small mono">{{ artifact.path }}</div>
 {% if artifact.front %}<details data-key="front-{{ phase }}"><summary class="muted small">metadata (front matter)</summary><pre class="svc-log">{{ artifact.front }}</pre></details>{% endif %}
-{% if artifact.md %}<article class="md">{{ artifact.text|md }}</article>{% else %}<pre class="svc-log">{{ artifact.text }}</pre>{% endif %}
+{% if artifact.blank %}<p class="muted">Still spec-kitty's blank template: the agent fills it in once your questions are answered.</p>
+<details data-key="blank-{{ phase }}"><summary class="muted small">show the template</summary><article class="md">{{ artifact.text|md }}</article></details>
+{% elif artifact.md %}<article class="md">{{ artifact.text|md }}</article>{% else %}<pre class="svc-log">{{ artifact.text }}</pre>{% endif %}
 {% elif phase != 'merge' and phase != 'accept' %}
 <p class="muted">{{ artifact_name }} doesn't exist yet.</p>
 {% endif %}

@@ -1,13 +1,13 @@
 :root {
   --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6f6d66; --line: #e3e1da;
-  --accent: #2f5fd0; --good: #1f7a4d; --good-bg: #e3f3ea; --warn: #9a5b00; --warn-bg: #fbefd9;
+  --accent: #2f5fd0; --on-accent: #fff; --good: #1f7a4d; --good-bg: #e3f3ea; --warn: #9a5b00; --warn-bg: #fbefd9;
   --bad: #b3261e; --bad-bg: #fbe4e2; --live: #2f5fd0;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #161614; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9a988f; --line: #33322e;
-    --accent: #7fa2ff; --good: #6fd19c; --good-bg: #1d3328; --warn: #f0b35a; --warn-bg: #3a2d16;
+    --accent: #7fa2ff; --on-accent: #0f1a33; --good: #6fd19c; --good-bg: #1d3328; --warn: #f0b35a; --warn-bg: #3a2d16;
     --bad: #ff8a80; --bad-bg: #3d1f1d; --live: #7fa2ff;
   }
 }
@@ -48,7 +48,7 @@ table.grid { width: 100%; border-collapse: collapse; background: var(--panel); b
 .two { display: grid; grid-template-columns: 3fr 2fr; gap: 24px; }
 @media (max-width: 1000px) { .two { grid-template-columns: 1fr; } }
 
-button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }
 button:disabled { opacity: .5; cursor: progress; }
 button.ghost { background: transparent; color: var(--muted); border-color: var(--line); }
 button.danger { background: var(--bad); border-color: var(--bad); }
@@ -240,3 +240,32 @@ button.small { font-size: 12px; padding: 2px 8px; }
 .new-mission { display: flex; gap: 8px; align-items: flex-end; }
 .new-mission textarea { flex: 1; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
 .draft { font-size: 13px; margin-top: 6px; }
+
+/* agent prose in transcripts, rendered from Markdown */
+.ev.md { white-space: normal; }
+.ev.md p, .ev.md ul, .ev.md ol { margin: 0 0 6px; }
+.ev.md > div > :last-child { margin-bottom: 0; }
+.ev.md ul, .ev.md ol { padding-left: 20px; }
+.ev.md li { margin: 2px 0; }
+.ev.md code { font-size: 12px; background: rgba(127,127,127,.12); padding: 0 3px; border-radius: 3px; }
+.ev.md pre { white-space: pre-wrap; background: rgba(127,127,127,.08); padding: 6px 8px; border-radius: 5px; }
+.ev.md h1, .ev.md h2, .ev.md h3 { font-size: 14px; margin: 8px 0 4px; }
+.ev-head { font-size: 11.5px; color: var(--muted, #777); margin-bottom: 4px; }
+
+/* questions as answer cards above the composer */
+.q-head { font-size: 14px; margin: 12px 0 4px; }
+.decision { background: color-mix(in srgb, #e0a526 7%, var(--panel)); }
+.decision .opts { flex-direction: column; }
+.decision .opts form { display: block; }
+.decision .opts button.opt { display: flex; gap: 8px; align-items: flex-start; width: 100%; text-align: left;
+  background: var(--panel, #fff); color: var(--ink, #222); border: 1px solid var(--line, #ddd); padding: 8px 10px;
+  border-radius: 6px; font-weight: 400; cursor: pointer; }
+.decision .opts button.opt:hover { border-color: #e0a526; background: color-mix(in srgb, #e0a526 14%, var(--panel)); }
+.decision .opts button.opt.rec { border-color: #e0a526; border-width: 2px; }
+.decision .opt .letter { flex: none; font-weight: 700; width: 18px; height: 18px; line-height: 18px; text-align: center;
+  border-radius: 50%; background: #e0a526; color: #fff; font-size: 11px; }
+.decision .rec-tag { margin-left: auto; flex: none; font-size: 11px; font-weight: 600; color: #a06d00; }
+.banner.waiting { border: 1px solid #e0a526; background: color-mix(in srgb, #e0a526 14%, var(--panel)); color: var(--ink); }
+.decision .sent { display: flex; gap: 8px; align-items: center; margin: 8px 0 2px; color: var(--muted); }
+.spinner { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid #e0a526; border-top-color: transparent; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

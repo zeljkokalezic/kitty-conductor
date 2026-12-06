@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -26,6 +27,41 @@ from ..state import State
 
 HERE = Path(__file__).parent
 _MD = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table")  # raw HTML off: repo text is data
+
+
+# spec-kitty's control markers on a line of their own (WAITING_FOR_DISCOVERY_INPUT, …): not for the human.
+_MARKER = re.compile(r"^[ \t]*[A-Z]+(?:_[A-Z]+){2,}[ \t]*$", re.M)
+
+
+def with_html(item: dict | None) -> dict | None:
+    """Agent prose in a transcript is Markdown: send it rendered (raw HTML stays off, so it is escaped)."""
+    if not item:
+        return item
+    if item["kind"] == "multi":
+        item["items"] = [with_html(i) for i in item["items"]]
+    elif item["kind"] == "text":
+        item["html"] = _MD.render(_MARKER.sub("", item["text"]))
+    elif item["kind"] == "final":
+        head, _, body = item["text"].partition("\n")
+        item["head"], item["html"] = head, _MD.render(body) if body.strip() else ""
+    return item
+
+
+# Case-insensitive "recommend", but the option letter must be a capital ("recommend a smaller …" is not A).
+_REC = re.compile(r"(?i:recommend(?:ed|s|ation)?)[^\n.]{0,40}?\*{0,2}\b(?:(?i:option)\s+)?([A-J])\b(?![a-z])")
+
+
+# An option line that itself says it's recommended: "- **B.** A, plus a split … *(I recommend this.)*"
+_REC_LINE = re.compile(r"^\s*(?:[-*]\s+)?\**([A-J])[.):]\**\s.*(?i:recommend)", re.M)
+
+
+def recommended_option(message: str, options: list[str]) -> int | None:
+    """The option the agent recommends in its message ("I recommend **B**"), as an index into options."""
+    m = _REC_LINE.search(message or "") or _REC.search(message or "")
+    if not m:
+        return None
+    i = ord(m.group(1).upper()) - ord("A")
+    return i if 0 <= i < len([o for o in options if o != "Other"]) else None
 COLUMNS = [
     ("planned", ("planned",)),
     ("in progress", ("claimed", "in_progress")),
@@ -180,9 +216,19 @@ def create_app(cfg_path: Path) -> FastAPI:
         for svc in svcs:
             svc["log_tail"] = services_mod.tail(svc["log_path"], 30) if svc["log_path"] else ""
         cur = state.current_run(project, mission, wp)
+        decisions = []
+        if wp in pl.PHASE_ROLES:  # open Decision Moments for this phase, as answer cards above the composer
+            decisions = [d for d in sched.kitty.decisions(sched.project_path(project), mission)
+                         if d["origin"] == wp or d["origin"] not in pl.PHASE_ROLES]
+            pending = [m["text"] for m in state.messages(project=project, mission=mission, wp=wp, limit=20)
+                       if m["status"] == "pending"]
+            for d in decisions:
+                d["recommended"] = recommended_option(cur.summary if cur else "", d["options"])
+                # Answered and the agent is on it (or the answer is queued): show that, not the options again.
+                d["sent"] = bool(cur and cur.active) or any(d["decision_id"] in t for t in pending)
         return {"messages": list(reversed(state.messages(project=project, mission=mission, wp=wp, limit=20))),
                 "services": svcs, "agent_busy": bool(cur and cur.active), "has_session": bool(cur),
-                "flag": state.flags(project, mission).get(wp)}
+                "flag": state.flags(project, mission).get(wp), "decisions": decisions}
 
     async def subject_or_404(project: str, mission: str, key: str):
         """A WP, or a mission phase (whose runs and chat are keyed by the phase name)."""
@@ -233,7 +279,8 @@ def create_app(cfg_path: Path) -> FastAPI:
         if f.suffix == ".md" and text.startswith("---\n") and "\n---" in text[4:]:  # YAML front matter
             end = text.index("\n---", 4)
             front, text = text[4:end].strip(), text[end + 4:].lstrip("-").lstrip("\n")
-        return {"path": str(f), "text": text[:200_000], "md": f.suffix == ".md", "front": front[:20_000]}
+        return {"path": str(f), "text": text[:200_000], "md": f.suffix == ".md", "front": front[:20_000],
+                "blank": phase in ("specify", "plan") and not pl.written(f)}
 
     @app.get("/p/phase/{project}/{mission}/{phase}/info", response_class=HTMLResponse)
     async def p_phase_info(request: Request, project: str, mission: str, phase: str):
@@ -393,7 +440,7 @@ def create_app(cfg_path: Path) -> FastAPI:
                     buf += chunk
                     *lines, buf = buf.split("\n")
                     for line in lines:
-                        item = render_event(line)
+                        item = with_html(render_event(line))
                         if item:
                             yield f"data: {json.dumps(item)}\n\n"
                 r = state.run(run_id)
