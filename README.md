@@ -132,10 +132,10 @@ Any agent in `conductor.yaml` is just a binary that speaks the Claude Code CLI. 
 a first-class agent with a two-line wrapper that points Claude Code at the local server instead of
 Anthropic. Two setups work well today:
 
-- **Strata** — a desktop app that loads models locally. It picks a new port and API key on every
-  load, so the `claude-strata` wrapper looks them up each time.
-- **Project Maya** — a local inference server on a fixed address and key, so `claude-maya` needs no
-  discovery.
+- **[Strata](https://github.com/Niko1221/Strata)** — a desktop app that loads models locally. It
+  picks a new port and API key on every load, so the `claude-strata` wrapper looks them up each time.
+- **[Project Maya](https://github.com/mw00/project-maya)** — a local inference server on a fixed
+  address and key, so `claude-maya` needs no discovery.
 
 ```yaml
 # conductor.yaml — a local agent is an ordinary agent with a health probe
