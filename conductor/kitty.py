@@ -185,11 +185,15 @@ class Kitty:
         return counts
 
     # ---- writes: orchestrator-api only (docs/guides/how-to/collaboration/build-custom-orchestrator.md)
-    def action(self, project: Path, mission: str, wp: str, role: str, agent: str, timeout: int = 1800) -> dict:
+    def action(self, project: Path, mission: str, wp: str, role: str, agent: str, timeout: int = 1800,
+               not_bulk_edit: bool = False) -> dict:
         """Run `spec-kitty agent action implement|review` (what /spec-kitty.implement and /spec-kitty.review
         do): it claims the WP, prepares the workspace and writes spec-kitty's own agent prompt (fix-mode prompt
-        on rework, checklist and baseline on review). Returns the stdout, workspace and prompt text."""
-        proc = subprocess.run([self.binary, "agent", "action", role, wp, "--mission", mission, "--agent", agent],
+        on rework, checklist and baseline on review). Returns the stdout, workspace and prompt text.
+        `not_bulk_edit`: the human confirmed the mission isn't a bulk edit although its spec reads like one
+        (implement only: spec-kitty asks again on every claim, and `change_mode` has no "not bulk" value)."""
+        ack = ["--acknowledge-not-bulk-edit"] if not_bulk_edit and role == "implement" else []
+        proc = subprocess.run([self.binary, "agent", "action", role, wp, "--mission", mission, "--agent", agent, *ack],
                               cwd=project, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return parse_action_output(proc.returncode, proc.stdout, proc.stderr)
 

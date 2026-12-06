@@ -311,6 +311,12 @@ def create_app(cfg_path: Path) -> FastAPI:
         await sched.approve(project, mission, gate)
         return ok()
 
+    @app.post("/api/not-bulk-edit")
+    async def api_not_bulk_edit(project: str = Form(...), mission: str = Form(...)):
+        _check(project)
+        await sched.acknowledge_not_bulk_edit(project, mission)
+        return ok()
+
     @app.post("/api/missions/new")
     async def api_new_mission(project: str = Form(...), brief: str = Form(...)):
         _check(project)

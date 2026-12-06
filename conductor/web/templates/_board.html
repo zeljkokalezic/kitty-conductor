@@ -39,6 +39,7 @@
           {% if c.external %}<span class="badge">external</span>{% endif %}
         </div>
         {% if c.flag %}<div class="flag">⚑ {{ c.flag.reason }}
+          {% with flag=c.flag %}{% include "_bulk_ack.html" %}{% endwith %}
           {% if c.runs %}<a class="reply" href="/m/{{ project }}/{{ mission }}/wp/{{ w.wp_id }}#chat">Reply to agent →</a>{% endif %}</div>{% endif %}
         {% if run %}
           <div class="run-line">

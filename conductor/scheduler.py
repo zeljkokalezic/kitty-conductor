@@ -58,6 +58,27 @@ def kitty_safe(text: str) -> str:
     return re.sub(r"#(?=\d)", "", text)
 
 
+NOT_BULK_EDIT = "ack:not-bulk-edit"   # approvals entry: the human says this mission is not a bulk edit
+BULK_EDIT_FLAG = "Bulk edit?"
+
+
+def refusal(message: str, limit: int = 600) -> str:
+    """spec-kitty's error text for a flag: without Rich's box drawing, whitespace collapsed."""
+    text = re.sub(r"[\u2500-\u257f]+", " ", message or "")
+    return _one_line(re.sub(r"\s+", " ", text).strip(), limit)
+
+
+def bulk_edit_reason(message: str, wp: str) -> str | None:
+    """The flag for spec-kitty's bulk-edit inference warning, which refuses the claim until someone decides."""
+    if "Bulk Edit Inference Warning" not in (message or ""):
+        return None
+    words = re.findall(r"'([^']+)' \(\d+pt\)", message)
+    seen = f" (it matched {', '.join(dict.fromkeys(words))})" if words else ""
+    return (f"{BULK_EDIT_FLAG} spec-kitty won't start {wp}: the spec's wording looks like a bulk edit{seen}. "
+            "If it isn't one, confirm that below and implementation continues. If it is, set change_mode to "
+            "bulk_edit in the mission's meta.json and add its occurrence map.")
+
+
 def _one_line(text: str | None, limit: int = 900) -> str:
     """Activity Log entries are single markdown list lines: drop tags, collapse whitespace, trim."""
     import re
@@ -552,6 +573,17 @@ class Scheduler:
                        wp=gate.split(":", 1)[1])
         await self.bump()
 
+    async def acknowledge_not_bulk_edit(self, project: str, mission: str) -> None:
+        """The human confirmed the mission isn't a bulk edit: later claims pass --acknowledge-not-bulk-edit,
+        and the WPs spec-kitty refused for it are unflagged so the WP loop picks them up again."""
+        self.state.approve(project, mission, NOT_BULK_EDIT)
+        for wp, f in self.state.flags(project, mission).items():
+            if (f.get("reason") or "").startswith(BULK_EDIT_FLAG):
+                self.state.clear_flag(project, mission, wp)
+        self.state.log("you confirmed this mission is not a bulk edit (spec-kitty's wording check)",
+                       project=project, mission=mission)
+        await self.bump()
+
     async def build_step(self, project: str, mission: str) -> None:
         """The WP loop (implement → review → rework) while the mission is in its build phase."""
         snap = await self.snapshot(project, mission)
@@ -867,20 +899,23 @@ class Scheduler:
         # spec-kitty's --agent is the claim identity; the conductor's agent name matches what it records on
         # its own transitions (block/unblock), so the claim and the action agree.
         path = self.project_path(project)
+        ack = NOT_BULK_EDIT in self.state.approvals(project, mission)
         try:
-            info = await self._kitty(self.kitty.action, path, mission, wp, role, agent)
+            info = await self._kitty(self.kitty.action, path, mission, wp, role, agent, not_bulk_edit=ack)
         except KittyError as e:
             m = re.search(r"already claimed for \w+ by '([^']+)'", e.message)
             if not m:
-                self.flag(project, mission, wp, f"spec-kitty agent action {role} refused: {e.message[:300]}")
+                self.flag(project, mission, wp, bulk_edit_reason(e.message, wp)
+                          or f"spec-kitty agent action {role} refused: {refusal(e.message)}")
                 return None
             # Taking over a claim made under another identity (Adopt, an earlier session): act as that claimant.
             self.state.log(f"{wp} is claimed by '{m.group(1)}': dispatching {agent} under that claim",
                            project=project, mission=mission, wp=wp)
             try:
-                info = await self._kitty(self.kitty.action, path, mission, wp, role, m.group(1))
+                info = await self._kitty(self.kitty.action, path, mission, wp, role, m.group(1), not_bulk_edit=ack)
             except KittyError as e2:
-                self.flag(project, mission, wp, f"spec-kitty agent action {role} refused: {e2.message[:300]}")
+                self.flag(project, mission, wp, bulk_edit_reason(e2.message, wp)
+                          or f"spec-kitty agent action {role} refused: {refusal(e2.message)}")
                 return None
         meta = {k: v for k, v in info.items() if k != "prompt"}
         return self._start_run(project, mission, wp, role, kind, agent, Path(info["workspace_path"]),

@@ -1,0 +1,7 @@
+{% if flag and (flag.reason or '').startswith('Bulk edit?') %}
+<form data-api action="/api/not-bulk-edit" class="inline"
+      data-confirm="Confirm this mission is not a bulk edit? spec-kitty is then told so on every implement claim.">
+  <input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="mission" value="{{ mission }}">
+  <button>Not a bulk edit: continue</button>
+</form>
+{% endif %}

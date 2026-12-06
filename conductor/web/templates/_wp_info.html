@@ -10,7 +10,8 @@
     {% if run and run.active %}<span class="badge live-badge">{{ run.agent }} working</span>{% endif %}
   </div>
   {% if w.deps %}<div class="small muted">Depends on {{ w.deps|join(', ') }}</div>{% endif %}
-  {% if c.flag %}<div class="flag">⚑ {{ c.flag.reason }}</div>{% endif %}
+  {% if c.flag %}<div class="flag">⚑ {{ c.flag.reason }}
+    {% with flag=c.flag %}{% include "_bulk_ack.html" %}{% endwith %}</div>{% endif %}
   <div class="wp-actions">{{ wp_actions(c) }}</div>
 </div>
 

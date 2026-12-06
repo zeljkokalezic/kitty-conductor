@@ -582,3 +582,31 @@ def test_recommended_option_and_hidden_markers():
     html = with_html({"kind": "text", "text": "Pick one.\n\nWAITING_FOR_DISCOVERY_INPUT"})["html"]
     assert "WAITING_FOR" not in html and "Pick one" in html
     assert "PHASE COMPLETE" in with_html({"kind": "text", "text": "Done.\n\nPHASE COMPLETE"})["html"]
+
+
+def test_bulk_edit_inference_refusal_becomes_an_acknowledgeable_flag(tmp_path):
+    from conductor.scheduler import BULK_EDIT_FLAG, bulk_edit_reason, refusal
+    msg = ("readable-game-modules (target for this mission)\nCreating workspace for WP01...\n\n"
+           "╭──────── Bulk Edit Inference Warning ────────╮\n"
+           "│ This mission's spec contains language suggesting a bulk edit (score: 5/4): │\n"
+           "│   Matched: 'bulk edit' (3pt), 'rename' (2pt), 'change' (1pt) │\n"
+           "│ If it is NOT, re-run with --acknowledge-not-bulk-edit to suppress. │\n╰─────╯")
+    reason = bulk_edit_reason(msg, "WP01")
+    assert reason.startswith(BULK_EDIT_FLAG) and "'bulk edit'" not in reason and "bulk edit, rename, change" in reason
+    assert bulk_edit_reason("WP01 is already claimed", "WP01") is None
+    clean = refusal(msg)
+    assert "│" not in clean and "╭" not in clean and "--acknowledge-not-bulk-edit" in clean
+
+    # The acknowledgement reaches spec-kitty on implement claims only (review has no such option).
+    seen = []
+    fake = tmp_path / "spec-kitty"
+    fake.write_text("#!/bin/sh\necho \"$@\" >> " + str(tmp_path / "args") + "\nexit 1\n")
+    fake.chmod(0o755)
+    k = Kitty(str(fake))
+    for role in ("implement", "review"):
+        try:
+            k.action(tmp_path, "m", "WP01", role, "claude", not_bulk_edit=True)
+        except Exception:
+            pass
+    seen = (tmp_path / "args").read_text().splitlines()
+    assert seen[0].endswith("--acknowledge-not-bulk-edit") and "acknowledge" not in seen[1]
