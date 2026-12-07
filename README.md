@@ -339,6 +339,9 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
   A review (or implementation) that ends without a verdict while its agent is out of quota is **held**, not
   flagged: the conductor logs why it is paused and resumes the agent's own session automatically once the
   window resets, instead of waking you or spending the nudge budget on an agent that cannot work yet.
+  The same goes for a chat reply, a phase run (specify, plan, mission review, …) and a new mission's
+  specify run that the limit cuts off mid-turn: held, then resumed in the same session. A run that ended
+  normally, such as an agent stopping to ask you something, still waits for you, limit or not.
 - **spec-kitty gates.** `agent action implement` refuses until `/spec-kitty.analyze` has written a current
   `analysis-report.md`; the conductor flags the WP with that message.
 

@@ -144,8 +144,9 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
 
     `limited` holds the agents that are out of Claude plan quota right now. A run that ended without a
     verdict or hand-off is *held* for such an agent (Action "hold") instead of being nudged, submitted or
-    flagged: the tick loop resumes it on its own once the limit clears. A killed run is never held — a
-    human stopped it, so it still surfaces."""
+    flagged: the tick loop resumes it on its own once the limit clears. A chat run is held only when the
+    limit itself cut it off (Run.hit_limit), and is then resumed as a chat ("resume"); a chat that ended
+    normally is a reply for the human. A killed run is never held — a human stopped it, so it still surfaces."""
     if snap.complete:
         return [Action("complete", reason="all work packages approved")]
     actions: list[Action] = []
@@ -160,6 +161,11 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             continue  # another WP is running in the same lane worktree
         n = nudges.get(w.wp_id, 0)
         over = w.cycles - w.forgiven >= limit
+        cut_chat = run is not None and run.kind == "chat" and run.hit_limit
+        if cut_chat and w.lane in ("claimed", "in_progress", "in_review", "blocked"):
+            if run.agent in limited:
+                actions.append(Action("hold", w.wp_id, run.agent))
+                continue
 
         if w.lane == "planned":
             if over:
@@ -177,6 +183,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                     actions.append(Action("block", w.wp_id, reason=f"{w.cycles} review rejections (limit {limit})"))
                     continue
                 kind, agent = "rework", cfg.routing.implement
+            elif cut_chat:
+                kind, agent = "resume", run.agent
             elif run.kind == "chat":
                 actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
                 continue
@@ -197,24 +205,30 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         elif w.lane == "in_review":
             if run is None or run.role != "review":
                 continue  # someone else is reviewing
-            if run.kind == "chat":
+            if cut_chat:
+                kind, agent = "resume", run.agent
+            elif run.kind == "chat":
                 actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
                 continue
-            if run.status != "killed" and run.agent in limited:
+            elif run.status != "killed" and run.agent in limited:
                 actions.append(Action("hold", w.wp_id, run.agent))
                 continue
-            act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
-            if act.kind != "nudge":
-                actions.append(act)
-                continue
-            kind, agent = "nudge", run.agent
+            else:
+                act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
+                if act.kind != "nudge":
+                    actions.append(act)
+                    continue
+                kind, agent = "nudge", run.agent
         elif w.lane == "blocked":
-            if run is not None and run.kind == "chat":
-                actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
-            elif run is not None:  # our agent gave up and moved it to blocked
-                actions.append(Action("flag", w.wp_id, reason=f"{run.agent} moved {w.wp_id} to blocked: "
-                                                               f"{_one_line(run.summary, 300) or 'no reason given'}"))
-            continue
+            if cut_chat:
+                kind, agent = "resume", run.agent
+            else:
+                if run is not None and run.kind == "chat":
+                    actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+                elif run is not None:  # our agent gave up and moved it to blocked
+                    actions.append(Action("flag", w.wp_id, reason=f"{run.agent} moved {w.wp_id} to blocked: "
+                                                                   f"{_one_line(run.summary, 300) or 'no reason given'}"))
+                continue
         else:
             continue
 
@@ -225,7 +239,7 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             busy.add(w.lane_id)
         actions.append(Action(kind, w.wp_id, agent, reason=run and kind == "nudge" and
                               f"your session ended ({run.status}) but {w.wp_id} is still {w.lane}." or "",
-                              run_id=run.id if run and kind == "nudge" else None))
+                              run_id=run.id if run and kind in ("nudge", "resume") else None))
     return actions
 
 
@@ -509,6 +523,12 @@ class Scheduler:
             await self.dispatch_phase(project, mission, act.phase)
         elif act.kind == "flag":
             self.flag(project, mission, act.phase, act.reason)
+        elif act.kind == "hold":  # the usage limit cut the phase run off: resumed once the agent has quota
+            run = self.state.run(act.run_id)
+            if run:
+                self._log_hold(project, mission, act.phase, run.agent)
+        elif act.kind == "resume":
+            await self.resume_after_limit(project, mission, act.phase, act.run_id)
         elif act.kind == "gate":
             key = (project, mission, act.reason)
             if key not in self._gates_logged:
@@ -562,7 +582,7 @@ class Scheduler:
         pflags = {k: v for k, v in flags.items() if k in pl.PHASE_ROLES}
         pflags.update({ph: {} for p, m, ph in self.dispatching if (p, m) == (project, mission) and ph in pl.PHASE_ROLES})
         approvals = self.state.approvals(project, mission)
-        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags)
+        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags, self.limited)
         cur = pl.current_phase(st)
         phases = []
         for ph in pl.PHASES:
@@ -671,6 +691,30 @@ class Scheduler:
         finally:
             self.dispatching.discard(key)
 
+    async def resume_after_limit(self, project: str, mission: str, phase: str, run_id: int) -> int | None:
+        """Resume, in its own session, a phase run the usage limit cut off, once its agent can work again.
+        Same rules as dispatch_phase: one phase run per project, a healthy agent with a free slot."""
+        key = (project, mission, phase)
+        run = self.state.run(run_id)
+        if key in self.dispatching or run is None:
+            return None
+        acfg = self.cfg.agents.get(run.agent)
+        if acfg is None:
+            self.flag(project, mission, phase, f"{run.agent} hit its usage limit and is no longer configured: Retry")
+            return None
+        active = self.state.runs(active=True)
+        if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
+            return None
+        h = self.health.get(run.agent)
+        if (h and not h.ok) or sum(1 for r in active if r.agent == run.agent) >= acfg.max_parallel:
+            return None
+        self.dispatching.add(key)
+        try:
+            return await self.nudge(project, mission, phase, run.id, "usage limit reset: resuming",
+                                    kind="chat" if run.kind == "chat" else "nudge", prompt=pl.LIMIT_RESUME)
+        finally:
+            self.dispatching.discard(key)
+
     async def start_mission(self, project: str, brief: str) -> int:
         """New mission from a brief: /spec-kitty.specify under a draft key until spec-kitty names it."""
         await self.refresh_missions(force=True)
@@ -716,6 +760,11 @@ class Scheduler:
             return
         if run is None:
             await self.dispatch_phase(project, key, "specify", brief=d["brief"])
+        elif run.hit_limit:  # the usage limit cut the specify run off: wait for quota, then resume it
+            if run.agent in self.limited:
+                self._log_hold(project, key, "specify", run.agent)
+            else:
+                await self.resume_after_limit(project, key, "specify", run.id)
         elif "specify" not in self.state.flags(project, key):
             self.flag(project, key, "specify", pl.CHAT_WAITING if run.kind == "chat" else
                       f"{run.agent} stopped before creating the mission: read its last message and reply")
@@ -739,6 +788,9 @@ class Scheduler:
             await self.submit(project, mission, act.wp, act.run_id)
         elif act.kind == "nudge":
             await self.nudge(project, mission, act.wp, act.run_id, act.reason)
+        elif act.kind == "resume":  # a chat the usage limit cut off: resume it as a chat, now that quota is back
+            await self.nudge(project, mission, act.wp, act.run_id, "usage limit reset: resuming", kind="chat",
+                             prompt=pl.LIMIT_RESUME)
         self.invalidate(project, mission)
 
     # ---- messages from the dashboard ----------------------------------------
@@ -974,19 +1026,21 @@ class Scheduler:
     async def review(self, project: str, mission: str, wp: str, agent: str) -> int | None:
         return await self._dispatch(project, mission, wp, "review", agent, "primary")
 
-    async def nudge(self, project: str, mission: str, wp: str, parent_id: int | None, problem: str = "") -> int | None:
-        """Resume the agent's own session once with a short corrective message."""
+    async def nudge(self, project: str, mission: str, wp: str, parent_id: int | None, problem: str = "",
+                    kind: str = "nudge", prompt: str | None = None) -> int | None:
+        """Resume the agent's own session once with a short corrective message (or `prompt`). A resumed chat
+        stays kind "chat", so its reply goes to the human, and it does not spend the WP's nudge budget."""
         parent = self.state.run(parent_id) if parent_id else self.state.latest_run(project, mission, wp)
         if not parent or not parent.workspace or not parent.session_id:
             self.flag(project, mission, wp, "nothing to resume")
             return None
-        run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind="nudge",
+        run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind=kind,
                                     parent_id=parent.id, agent=parent.agent, session_id=parent.session_id,
                                     workspace=parent.workspace, prompt_file=parent.prompt_file, meta=parent.info)
-        if parent.role in pl.PHASE_ROLES:
+        if prompt is None and parent.role in pl.PHASE_ROLES:
             prompt = (f"Kitty Conductor: {problem or 'please continue.'}\nContinue the {parent.role} phase from where you "
                       f"stopped. If you need the human, put your question in your final message and end your turn.")
-        else:
+        elif prompt is None:
             snap = self.snapshots.get((project, mission))
             lane = next((w.lane for w in snap.wps if w.wp_id == wp), "?") if snap else "?"
             prompt = NUDGE_PROMPT.format(wp=wp, lane=lane, problem=problem, finish=FINISH[parent.role])

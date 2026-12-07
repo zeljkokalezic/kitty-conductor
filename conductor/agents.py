@@ -211,6 +211,9 @@ class ClaudeAdapter:
                       prompt, cwd, self._env(sb))
 
 
+USAGE_LIMIT = "usage_limit_reached"   # the result event's api_error when the plan limit cut a run off
+
+
 def parse_result(log_path: Path) -> dict:
     """Pull cost / final message out of a stream-json log (last `result` event)."""
     out: dict = {}
@@ -229,6 +232,7 @@ def parse_result(log_path: Path) -> dict:
         if ev.get("type") == "result":
             out["cost_usd"] = ev.get("total_cost_usd")
             out["is_error"] = ev.get("is_error")
+            out["api_error"] = ev.get("api_error")
             res = ev.get("result")
             out["text"] = res if isinstance(res, str) else (json.dumps(res) if res else "")
             out["summary"] = (out["text"] or ev.get("subtype") or "")[:4000]

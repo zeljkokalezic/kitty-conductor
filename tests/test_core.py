@@ -23,10 +23,10 @@ def cfg(tmp_path):
 
 
 def run(id=1, role="implement", status="succeeded", kind="primary", agent="strata", outcome=None, wp="WP01",
-        summary=None):
+        summary=None, error=None):
     return Run(id=id, project="p", mission="m", wp=wp, role=role, kind=kind, parent_id=None, agent=agent,
                status=status, pid=1, session_id="s", workspace="/w", prompt_file=None, log_path=None, cmd=None,
-               exit_code=0, cost_usd=None, summary=summary, error=None,
+               exit_code=0, cost_usd=None, summary=summary, error=error,
                outcome=json.dumps(outcome) if outcome else None, meta=None, started_at=time.time(), ended_at=None)
 
 
@@ -91,6 +91,21 @@ def test_ended_implement_run_is_held_while_its_agent_is_limited(cfg):
     r = run(agent="strata")  # nudges spent -> conductor would submit on its own
     assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}, limited={"strata"}) == [("hold", "WP01", "strata")]
     assert d(cfg, s, {"WP01": r}, nudges={"WP01": 1}, limited=set()) == [("submit", "WP01", "strata")]
+
+
+def test_chat_cut_off_by_the_limit_is_held_then_resumed_as_a_chat(cfg):
+    cut = run(role="review", agent="claude", kind="chat", status="failed", error="usage_limit_reached")
+    for lane in ("in_review", "blocked"):
+        s = snap(WPInfo("WP01", lane, []))
+        assert d(cfg, s, {"WP01": cut}, limited={"claude"}) == [("hold", "WP01", "claude")]
+        assert d(cfg, s, {"WP01": cut}) == [("resume", "WP01", "claude")]
+        assert d(cfg, s, {"WP01": cut}, healthy={"strata": True, "claude": False}) == []  # waits for health
+
+
+def test_chat_that_ended_normally_still_waits_for_you_while_limited(cfg):
+    s = snap(WPInfo("WP01", "in_progress", []))
+    reply = run(kind="chat", summary="Which option?")
+    assert d(cfg, s, {"WP01": reply}, limited={"strata"}) == [("flag", "WP01", None)]
 
 
 def test_killed_run_is_flagged_even_while_the_agent_is_limited(cfg):
@@ -413,8 +428,8 @@ def st_(**kw):
 DESIGNED = dict(spec=True, plan=True, tasks=True, analysis=True, wps_total=2)
 
 
-def np_(st, approvals=(), latest=None, flags=None, gates=None):
-    return pl.next_phase(st, set(approvals), gates or Gates(), latest or {}, flags or {})
+def np_(st, approvals=(), latest=None, flags=None, gates=None, limited=()):
+    return pl.next_phase(st, set(approvals), gates or Gates(), latest or {}, flags or {}, set(limited))
 
 
 def test_pipeline_walks_the_phases_in_order():
@@ -547,6 +562,44 @@ def test_phase_complete_without_artifact_says_so_not_waiting_for_you():
     assert "says Review is complete" in a.reason and a.reason != pl.CHAT_WAITING
     plain = run(role="mission-review", wp="mission-review", agent="claude", kind="chat", summary="Which option?")
     assert np_(st_(**merged), latest={"mission-review": plain}).reason == pl.CHAT_WAITING
+
+
+def test_phase_run_cut_off_by_the_limit_is_held_then_resumed():
+    merged = dict(DESIGNED, wps_approved=2, wps_done=2, accepted=True)
+    cut = run(id=7, role="mission-review", wp="mission-review", agent="claude", status="failed",
+              error="usage_limit_reached")
+    a = np_(st_(**merged), latest={"mission-review": cut}, limited={"claude"})
+    assert (a.kind, a.phase, a.run_id) == ("hold", "mission-review", 7)
+    a = np_(st_(**merged), latest={"mission-review": cut})
+    assert (a.kind, a.phase, a.run_id) == ("resume", "mission-review", 7)
+    # an agent that stopped to ask is still the human's, limit or not
+    asked = run(role="mission-review", wp="mission-review", agent="claude", summary="Which option?")
+    assert np_(st_(**merged), latest={"mission-review": asked}, limited={"claude"}).kind == "flag"
+    killed = run(role="mission-review", wp="mission-review", agent="claude", status="killed",
+                 error="usage_limit_reached")
+    assert np_(st_(**merged), latest={"mission-review": killed}).kind == "flag"
+
+
+def test_unconfirmed_phase_cut_off_by_the_limit_resumes_unless_approved():
+    free = Gates(pause_after=[], pause_before=[])
+    cut = run(id=3, role="specify", wp="specify", agent="claude", status="failed", error="usage_limit_reached")
+    st = st_(spec=True, unconfirmed={"specify"})
+    assert np_(st, latest={"specify": cut}, gates=free, limited={"claude"}).kind == "hold"
+    assert (np_(st, latest={"specify": cut}).kind, np_(st, latest={"specify": cut}).phase) == ("resume", "specify")
+    assert np_(st, approvals={"after:specify"}, latest={"specify": cut}).kind == "dispatch"
+
+
+def test_limit_cut_is_recorded_on_the_run(tmp_path):
+    from conductor.runner import Runner
+    st = State(tmp_path / "db")
+    rid = st.add_run(project="p", mission="m", wp="WP01", role="review", agent="claude")
+    runner = Runner(st, tmp_path / "data")
+    runner.log_path(rid).write_text(json.dumps({
+        "type": "result", "is_error": True, "subtype": "success", "api_error": "usage_limit_reached",
+        "result": "You've hit your 5-hour limit"}) + "\n")
+    runner._finish(rid, 0, "succeeded")
+    r = st.run(rid)
+    assert r.status == "failed" and r.hit_limit
 
 
 def test_hand_written_mission_review_counts(tmp_path):

@@ -132,7 +132,7 @@ def gate_label(gate: str) -> str:
 
 @dataclass
 class PhaseAction:
-    kind: str                      # wait | build | dispatch | gate | flag | complete
+    kind: str                      # wait | build | dispatch | gate | flag | hold | resume | complete
     phase: str | None = None
     reason: str = ""
     run_id: int | None = None
@@ -141,10 +141,25 @@ class PhaseAction:
 CHAT_WAITING = "the agent replied and is waiting for you (see its last message)"
 COMPLETE_MARKER = "PHASE COMPLETE"
 CONFIRMED = ("specify", "plan")    # phases whose artifact appears before the phase is really finished
+LIMIT_RESUME = ("Kitty Conductor: your session was cut off by the Claude usage limit, which has now reset. "
+                "Pick up exactly where you stopped; if you were replying to the human, finish that reply.")
 
 
-def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flags: dict) -> PhaseAction:
-    """What the mission needs next. `latest`/`nudges`/`flags` are keyed by phase name."""
+def limit_cut(phase: str, run, limited) -> PhaseAction | None:
+    """A run the usage limit cut off left nothing for the human to answer: hold it while its agent is out of
+    quota, then resume its own session. Runs that ended normally (an agent asking a question) are not this."""
+    if run is None or not run.hit_limit:
+        return None
+    if run.agent in limited:
+        return PhaseAction("hold", phase, f"{run.agent} hit its usage limit; {LABELS.get(phase, phase)} resumes "
+                                          "automatically when it resets", run.id)
+    return PhaseAction("resume", phase, "usage limit reset: resuming", run.id)
+
+
+def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flags: dict,
+               limited=frozenset()) -> PhaseAction:
+    """What the mission needs next. `latest`/`nudges`/`flags` are keyed by phase name; `limited` holds the
+    agents out of Claude plan quota right now."""
     working = next((ph for ph, r in latest.items() if r is not None and r.active), None)
     if working:  # never gate, dispatch or finish while any agent is still working on this mission
         return PhaseAction("wait", working, "agent working")
@@ -162,8 +177,13 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         return PhaseAction("build", phase)
     i = PHASES.index(phase)
     prev = PHASES[i - 1] if i else None
-    if prev in st.unconfirmed and prev not in gates.pause_after and prev not in flags:
-        return PhaseAction("flag", prev, f"the agent didn't confirm {prev} is complete: read its last message")
+    if prev in st.unconfirmed and prev not in flags:
+        # Its artifact is there but the limit cut the run off before it confirmed: finish it, unless approved.
+        cut = None if f"after:{prev}" in approvals else limit_cut(prev, latest.get(prev), limited)
+        if cut:
+            return cut
+        if prev not in gates.pause_after:
+            return PhaseAction("flag", prev, f"the agent didn't confirm {prev} is complete: read its last message")
     gate = gate_for(phase, st, gates, approvals)
     if gate:
         return PhaseAction("gate", phase, gate)
@@ -173,6 +193,9 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         # answers on the phase page, or presses Retry. Never auto-nudge a question away.
         if run.status == "killed":
             return PhaseAction("flag", phase, f"run {run.id} was stopped")
+        cut = limit_cut(phase, run, limited)
+        if cut:
+            return cut
         if COMPLETE_MARKER in (run.summary or ""):
             # The agent believes it's done but spec-kitty's artifact isn't there: nothing for the human to
             # answer, the agent wrote something else (or somewhere else). Say so instead of "waiting for you".

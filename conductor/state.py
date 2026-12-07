@@ -114,6 +114,11 @@ class Run:
         return self.status == ACTIVE
 
     @property
+    def hit_limit(self) -> bool:
+        """The Claude plan's usage limit cut this run off (not a human stop)."""
+        return self.status != "killed" and self.error == "usage_limit_reached"
+
+    @property
     def duration(self) -> float:
         return (self.ended_at or time.time()) - self.started_at
 

@@ -73,6 +73,8 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
   - a review (or implementation) that ends without a verdict while its agent is out of Claude plan quota is
     held instead of flagged; the conductor logs the pause and resumes the agent's own session when the window
     resets, so a limit-death no longer wakes you or burns the nudge budget.
+  - extended to chat replies, phase runs and draft specify runs, but only those the limit itself cut off
+    (the run's `api_error: usage_limit_reached`), so a question the agent asked is never auto-answered.
 
 - **v0.1** (2026-12-06):
   - the WP loop on orchestrator-api: implement, review, rework, block, nudge and adopt;

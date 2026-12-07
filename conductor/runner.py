@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .agents import Launch, parse_result
+from .agents import USAGE_LIMIT, Launch, parse_result
 from .state import State
 
 
@@ -69,6 +69,8 @@ class Runner:
         res = parse_result(self.log_path(run_id))
         if status == "succeeded" and res.get("is_error"):
             status = "failed"
+        if res.get("api_error") == USAGE_LIMIT and not error:
+            error = USAGE_LIMIT  # Run.hit_limit: the scheduler holds such a run and resumes it when quota returns
         if status == "failed" and not error:
             err_log = self.runs_dir / f"{run_id}.stderr.log"
             if err_log.exists():
