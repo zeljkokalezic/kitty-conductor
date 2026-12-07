@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -149,7 +149,7 @@ def parse_reset(text: str, now: float | None = None) -> float | None:
     if dt.timestamp() < now_dt.timestamp() - 86400:  # 'Jan 2' seen in late December
         dt = dt.replace(year=dt.year + 1)
     elif not m["mon"] and dt.timestamp() <= now_dt.timestamp():  # time only: the next one
-        dt = datetime.fromtimestamp(dt.timestamp() + 86400, tz)
+        dt = dt + timedelta(days=1)  # wall-clock arithmetic: same time tomorrow, even across a DST change
     return dt.timestamp()
 
 

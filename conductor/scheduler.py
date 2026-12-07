@@ -351,7 +351,10 @@ class Scheduler:
             self._sk_checked = time.time()
             self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
         results = await asyncio.gather(*(asyncio.to_thread(health.check, a) for a in self.cfg.agents.values()))
-        self.health = dict(zip(self.cfg.agents, results))
+        # Built locally and published once: the usage task and the tick both call this, and a reader must never
+        # see the fresh probe results (limited agent "ok") before the usage overrides are applied.
+        hl = dict(zip(self.cfg.agents, results))
+        usage_now = dict(self.usage)
         recent = self.state.runs(limit=40)
         for name, acfg in self.cfg.agents.items():
             if acfg.health in health.LOCAL_MODELS:
@@ -361,23 +364,24 @@ class Scheduler:
             polled = self._polled.get(acfg.binary)
             u = max((x for x in (from_runs, polled) if x and x.windows), key=lambda x: x.at, default=polled)
             if not u or not u.windows:
-                if self.health[name].ok:
+                if hl[name].ok:
                     err = (u.error if u else None) or "waiting for the first usage reading"
-                    self.health[name] = health.Health(False, err)
+                    hl[name] = health.Health(False, err)
                 if u:
-                    self.usage[name] = u
+                    usage_now[name] = u
                 continue
             if u:
                 if polled and polled.error and u is not polled:
                     u.error = polled.error
-                self.usage[name] = u
+                usage_now[name] = u
                 stale = time.time() - u.at > 3 * max(15, self.cfg.limits.usage_poll_seconds)
-                if stale and self.health[name].ok:
-                    self.health[name] = health.Health(False, "waiting for a fresh usage reading")
+                if stale and hl[name].ok:
+                    hl[name] = health.Health(False, "waiting for a fresh usage reading")
                     continue
-                if u.limited and self.health[name].ok:
+                if u.limited and hl[name].ok:
                     until = time.strftime("%H:%M", time.localtime(u.resets_at)) if u.resets_at else "reset"
-                    self.health[name] = health.Health(False, f"usage limit reached until {until}")
+                    hl[name] = health.Health(False, f"usage limit reached until {until}")
+        self.health, self.usage = hl, usage_now
         # Agents out of quota now: their ended runs are held (not flagged) until the window resets.
         self.limited = {name for name, u in self.usage.items() if u is not None and u.limited}
         self._limit_held = {k: a for k, a in self._limit_held.items() if a in self.limited}
@@ -637,17 +641,7 @@ class Scheduler:
         key = (project, mission, phase)
         if key in self.dispatching:
             return None
-        # Without Python sources the agent skips `spec-kitty review`, so its pytest check doesn't apply.
-        python = phase != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
-                                                                      self.project_path(project))
-        needs_review_cmd = phase == "mission-review" and python
-        if needs_review_cmd and not self.spec_kitty_health.ok:  # recheck now: Retry after the fix works
-            self._sk_checked = time.time()
-            self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
-        if needs_review_cmd and not self.spec_kitty_health.ok:
-            # The agent would only hit the same refusal and fall back to a hand-written review.
-            self.flag(project, mission, phase, f"spec-kitty: {self.spec_kitty_health.detail}, then Retry")
-            return None
+        # Cheap checks first: autopilot retries this every tick while the agent is busy or unhealthy.
         active = self.state.runs(active=True)
         if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
             return None  # phases share the main checkout (and its git commits): one at a time per project
@@ -657,6 +651,19 @@ class Scheduler:
             return None
         self.dispatching.add(key)
         try:
+            # Without Python sources the agent skips `spec-kitty review`, so its pytest check doesn't apply.
+            python = phase != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
+                                                                          self.project_path(project))
+            needs_review_cmd = phase == "mission-review" and python
+            if needs_review_cmd and not self.spec_kitty_health.ok:  # recheck now: Retry after the fix works
+                self._sk_checked = time.time()
+                self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
+            if needs_review_cmd and not self.spec_kitty_health.ok:
+                # The agent would only hit the same refusal and fall back to a hand-written review.
+                self.flag(project, mission, phase, f"spec-kitty: {self.spec_kitty_health.detail}, then Retry")
+                return None
+            if any(r.project == project and r.role in pl.PHASE_ROLES for r in self.state.runs(active=True)):
+                return None  # another phase started while we were checking
             prompt = pl.phase_prompt(phase, mission, brief, python)
             self.state.clear_flag(project, mission, phase)
             return self._start_run(project, mission, phase, phase, "primary", agent, self.project_path(project),

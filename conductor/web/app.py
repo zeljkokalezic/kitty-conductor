@@ -298,11 +298,14 @@ def create_app(cfg_path: Path) -> FastAPI:
         gate_here = gate and (gate.split(":", 1)[1] == phase)  # after:<this> or before:<this>
         dry_run = await sched.merge_dry_run(project, mission) if phase == "merge" and not ph["state"] == "done" else None
         meta = sched.kitty.meta(sched.project_path(project), mission) if phase == "accept" else {}
+        # Show the prompt the conductor actually sends (mission review skips `spec-kitty review` without Python).
+        python = phase != "mission-review" or await asyncio.to_thread(sched.kitty.has_python,
+                                                                      sched.project_path(project))
         return tpl.TemplateResponse(request, "_phase_info.html", ctx(
             request, project=project, mission=mission, phase=phase, label=pl.LABELS[phase], ph=ph, view=view,
             artifact=_artifact(project, mission, phase), artifact_name=pl.ARTIFACT[phase], open_decisions=open_d,
             answered=answered, gate=gate if gate_here else None, gate_label=pl.gate_label(gate) if gate_here else None,
-            dry_run=dry_run, meta=meta, command=pl.COMMAND[phase].format(mission=mission, brief="<brief>")))
+            dry_run=dry_run, meta=meta, command=pl.phase_prompt(phase, mission, "<brief>", python)))
 
     @app.post("/api/approve")
     async def api_approve(project: str = Form(...), mission: str = Form(...), gate: str = Form(...)):
@@ -363,10 +366,12 @@ def create_app(cfg_path: Path) -> FastAPI:
                             tick_seconds: int = Form(...), max_nudges: int = Form(...)):
         error = None
         try:
+            # The form edits only these fields: keep the rest (design/closeout routing, usage poll interval).
             new = config_mod.save_routing_and_limits(
-                cfg_path, config_mod.Routing(implement=implement, review=review),
-                config_mod.Limits(max_review_cycles=max_review_cycles, run_timeout_min=run_timeout_min,
-                                  tick_seconds=max(2, tick_seconds), max_nudges=max_nudges))
+                cfg_path, sched.cfg.routing.model_copy(update={"implement": implement, "review": review}),
+                sched.cfg.limits.model_copy(update={
+                    "max_review_cycles": max_review_cycles, "run_timeout_min": run_timeout_min,
+                    "tick_seconds": max(2, tick_seconds), "max_nudges": max_nudges}))
             sched.cfg.routing, sched.cfg.limits = new.routing, new.limits
             state.log(f"settings saved: implement={implement}, review={review}")
         except Exception as e:

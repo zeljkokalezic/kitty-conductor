@@ -26,7 +26,10 @@ def parse_envelope(stdout: str) -> dict:
     line = next((l for l in reversed(stdout.strip().splitlines()) if l.startswith("{")), None)
     if line is None:
         raise KittyError("NO_ENVELOPE", stdout.strip()[-2000:] or "empty output")
-    env = json.loads(line)
+    try:
+        env = json.loads(line)
+    except json.JSONDecodeError as e:
+        raise KittyError("BAD_ENVELOPE", f"{e}: {line[:500]}") from e
     if not env.get("success"):
         data = env.get("data") or {}
         raise KittyError(env.get("error_code") or "UNKNOWN",
@@ -62,10 +65,13 @@ class Kitty:
     def _run(self, project: Path, args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
         # Notes end up in tasks/*.md, where spec-kitty's issue-matrix gate reads any `#123` as a GitHub issue.
         args = [re.sub(r"#(?=\d)", "", a) if i and args[i - 1] == "--note" else a for i, a in enumerate(args)]
-        return subprocess.run(
-            [self.binary, *args], cwd=cwd or project, capture_output=True, text=True,
-            timeout=self.timeout, stdin=subprocess.DEVNULL,
-        )
+        try:
+            return subprocess.run(
+                [self.binary, *args], cwd=cwd or project, capture_output=True, text=True,
+                timeout=self.timeout, stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as e:  # callers handle KittyError; a raw timeout would abort the tick
+            raise KittyError("TIMEOUT", f"spec-kitty {' '.join(args[:3])} timed out after {self.timeout}s") from e
 
     def api(self, project: Path, command: str, **opts: str | None) -> dict:
         args = ["orchestrator-api", command]
@@ -193,8 +199,12 @@ class Kitty:
         `not_bulk_edit`: the human confirmed the mission isn't a bulk edit although its spec reads like one
         (implement only: spec-kitty asks again on every claim, and `change_mode` has no "not bulk" value)."""
         ack = ["--acknowledge-not-bulk-edit"] if not_bulk_edit and role == "implement" else []
-        proc = subprocess.run([self.binary, "agent", "action", role, wp, "--mission", mission, "--agent", agent, *ack],
-                              cwd=project, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        try:
+            proc = subprocess.run([self.binary, "agent", "action", role, wp, "--mission", mission, "--agent", agent,
+                                   *ack], cwd=project, capture_output=True, text=True, timeout=timeout,
+                                  stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as e:
+            raise KittyError("ACTION_FAILED", f"spec-kitty agent action {role} timed out after {timeout}s") from e
         return parse_action_output(proc.returncode, proc.stdout, proc.stderr)
 
     # ---- mission lifecycle (read-only) ------------------------------------------
