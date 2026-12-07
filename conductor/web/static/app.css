@@ -2,6 +2,7 @@
   --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6f6d66; --line: #e3e1da;
   --accent: #2f5fd0; --on-accent: #fff; --good: #1f7a4d; --good-bg: #e3f3ea; --warn: #9a5b00; --warn-bg: #fbefd9;
   --bad: #b3261e; --bad-bg: #fbe4e2; --live: #2f5fd0;
+  --amber: #e0a526; --amber-bg: #fff4da; --amber-ink: #6b4b00; --amber-fill: #f5d48a;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -9,6 +10,7 @@
     --bg: #161614; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9a988f; --line: #33322e;
     --accent: #7fa2ff; --on-accent: #0f1a33; --good: #6fd19c; --good-bg: #1d3328; --warn: #f0b35a; --warn-bg: #3a2d16;
     --bad: #ff8a80; --bad-bg: #3d1f1d; --live: #7fa2ff;
+    --amber: #d9a23a; --amber-bg: #3a2f12; --amber-ink: #f0c060; --amber-fill: #6b5216;
   }
 }
 * { box-sizing: border-box; }
@@ -178,7 +180,7 @@ pre.err { color: var(--bad); }
 .pill .usage .u i { position: absolute; inset: 0 auto 0 0; z-index: -1; }
 .pill .usage .u { z-index: 0; }
 .pill .usage .u.ok i { background: var(--good-bg); }
-.pill .usage .u.warn i { background: #f5d48a; }
+.pill .usage .u.warn i { background: var(--amber-fill); }
 .pill .usage .u.bad i { background: var(--bad-bg); }
 .pill .usage .u.bad { color: var(--bad); font-weight: 600; }
 .pill .usage .muted { font-size: 11px; }
@@ -191,6 +193,11 @@ pre.err { color: var(--bad); }
 
 /* Talking to the agent (WP detail page) */
 .chat { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0 4px; margin-top: 12px; }
+/* A sticky box taller than its scroller can't be scrolled into view: cap it, and let the notes and open
+   decisions scroll inside it while the composer stays put. */
+.chat { display: flex; flex-direction: column; max-height: 60vh; }
+.chat > [data-src] { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
+.chat > .composer, .chat > .small { flex: none; }
 .composer { display: flex; gap: 8px; align-items: flex-end; }
 .composer textarea { flex: 1; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); resize: vertical; min-height: 44px; }
 .chat .small, .small { font-size: 12px; }
@@ -220,20 +227,17 @@ button.small { font-size: 12px; padding: 2px 8px; }
 .pipeline .ph.done .dot { background: var(--good); }
 .pipeline .ph.active { color: var(--ink); border-color: var(--live); }
 .pipeline .ph.active .dot { background: var(--live); animation: pulse 2s ease-in-out infinite; }
-.pipeline .ph.gate, .pipeline .ph.waiting { color: var(--ink); border-color: #e0a526; background: #fff4da; }
-.pipeline .ph.gate .dot, .pipeline .ph.waiting .dot { background: #e0a526; }
+.pipeline .ph.gate, .pipeline .ph.waiting { color: var(--ink); border-color: var(--amber); background: var(--amber-bg); }
+.pipeline .ph.gate .dot, .pipeline .ph.waiting .dot { background: var(--amber); }
 .pipeline .ph.cur { font-weight: 600; }
 .pipeline .arrow { color: var(--muted); }
-.banner.gate { border: 1px solid #e0a526; background: #fff4da; color: var(--ink); }
-.banner.warn { border: 1px solid #e0a526; }
-@media (prefers-color-scheme: dark) {
-  .pipeline .ph.gate, .pipeline .ph.waiting, .banner.gate { background: #3a2f12; }
-}
+.banner.gate { border: 1px solid var(--amber); background: var(--amber-bg); color: var(--ink); }
+.banner.warn { border: 1px solid var(--amber); }
 .phase-head { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; }
 .pill-state { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--line); }
 .pill-state.done { color: var(--good); background: var(--good-bg); border-color: transparent; }
-.pill-state.gate, .pill-state.waiting { background: #fff4da; border-color: #e0a526; color: #6b4b00; }
-.decision { border: 1px solid #e0a526; border-radius: 8px; padding: 10px; margin: 8px 0; }
+.pill-state.gate, .pill-state.waiting { background: var(--amber-bg); border-color: var(--amber); color: var(--amber-ink); }
+.decision { border: 1px solid var(--amber); border-radius: 8px; padding: 10px; margin: 8px 0; }
 .decision .q { font-weight: 600; margin-bottom: 4px; }
 .decision .opts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .decision .opts button { text-align: left; white-space: normal; }
@@ -254,20 +258,20 @@ button.small { font-size: 12px; padding: 2px 8px; }
 
 /* questions as answer cards above the composer */
 .q-head { font-size: 14px; margin: 12px 0 4px; }
-.decision { background: color-mix(in srgb, #e0a526 7%, var(--panel)); }
+.decision { background: color-mix(in srgb, var(--amber) 7%, var(--panel)); }
 .decision .opts { flex-direction: column; }
 .decision .opts form { display: block; }
 .decision .opts button.opt { display: flex; gap: 8px; align-items: flex-start; width: 100%; text-align: left;
   background: var(--panel, #fff); color: var(--ink, #222); border: 1px solid var(--line, #ddd); padding: 8px 10px;
   border-radius: 6px; font-weight: 400; cursor: pointer; }
-.decision .opts button.opt:hover { border-color: #e0a526; background: color-mix(in srgb, #e0a526 14%, var(--panel)); }
-.decision .opts button.opt.rec { border-color: #e0a526; border-width: 2px; }
+.decision .opts button.opt:hover { border-color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, var(--panel)); }
+.decision .opts button.opt.rec { border-color: var(--amber); border-width: 2px; }
 .decision .opt .letter { flex: none; font-weight: 700; width: 18px; height: 18px; line-height: 18px; text-align: center;
-  border-radius: 50%; background: #e0a526; color: #fff; font-size: 11px; }
-.decision .rec-tag { margin-left: auto; flex: none; font-size: 11px; font-weight: 600; color: #a06d00; }
-.banner.waiting { border: 1px solid #e0a526; background: color-mix(in srgb, #e0a526 14%, var(--panel)); color: var(--ink); }
+  border-radius: 50%; background: var(--amber); color: #fff; font-size: 11px; }
+.decision .rec-tag { margin-left: auto; flex: none; font-size: 11px; font-weight: 600; color: var(--amber-ink); }
+.banner.waiting { border: 1px solid var(--amber); background: color-mix(in srgb, var(--amber) 14%, var(--panel)); color: var(--ink); }
 .decision .sent { display: flex; gap: 8px; align-items: center; margin: 8px 0 2px; color: var(--muted); }
-.spinner { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid #e0a526; border-top-color: transparent; animation: spin 0.9s linear infinite; }
+.spinner { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--amber); border-top-color: transparent; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* Mermaid diagrams */
