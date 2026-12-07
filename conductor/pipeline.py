@@ -44,6 +44,20 @@ COMMAND = {
                       "bugs and process improvements separate."),
 }
 
+# spec-kitty review's dead-code and BLE001 gates only scan Python: on a project without Python sources it writes
+# `verdict: fail` for a gate that could not run. There the skill's own review is the whole review.
+MISSION_REVIEW_NO_PYTHON = (
+    "Use the spec-kitty-mission-review skill to review the merged mission {mission}, but do not run "
+    "`spec-kitty review`: its dead-code and BLE001 gates only scan Python, and this project has no Python "
+    "sources, so it would write a fail verdict that is not a finding. Do the skill's review yourself and write "
+    "your report to kitty-specs/{mission}/mission-review.md, with your verdict near the top. "
+    "Record follow-ups; do not change code.")
+
+
+def phase_prompt(phase: str, mission: str, brief: str = "", python: bool = True) -> str:
+    template = MISSION_REVIEW_NO_PYTHON if phase == "mission-review" and not python else COMMAND[phase]
+    return template.format(mission=mission, brief=brief).strip()
+
 
 _PLACEHOLDER_TITLE = re.compile(r"^#\s.*\[[A-Z][A-Z0-9 _-]{2,}\]", re.M)
 

@@ -228,6 +228,17 @@ class Kitty:
         mdir = self.mission_dir(project, mission)
         return next((mdir / n for n in self.REVIEW_REPORTS if (mdir / n).exists()), mdir / self.REVIEW_REPORTS[0])
 
+    @staticmethod
+    def has_python(project: Path) -> bool:
+        """Whether the project tracks any Python source. `spec-kitty review`'s dead-code and BLE001 gates only
+        scan Python: without any, its dead-code gate reports 'undeterminable' as a fail verdict. Unknown -> True."""
+        try:
+            proc = subprocess.run(["git", "ls-files", "--", "*.py", "*.pyi"], cwd=project, capture_output=True,
+                                  text=True, timeout=30, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return proc.returncode != 0 or bool(proc.stdout.strip())
+
     def retrospective(self, project: Path, mission: str) -> Path | None:
         """kitty-specs/<slug>/retrospective.yaml (canonical), or the legacy .kittify/missions/<id>/ record."""
         canonical = self.mission_dir(project, mission) / "retrospective.yaml"

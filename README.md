@@ -237,7 +237,7 @@ Specify → Plan → Tasks → Analyze → Build (WP loop) → Accept → Merge 
 | Build | the WP loop below | every WP approved |
 | Accept | `/spec-kitty.accept` | `meta.json` has `accepted_by` |
 | Merge | `/spec-kitty.merge` (never pushes) | every WP `done` |
-| Mission review | the `spec-kitty-mission-review` skill (`spec-kitty review`) | `mission-review-report.md` |
+| Mission review | the `spec-kitty-mission-review` skill (`spec-kitty review`; skipped on projects without Python sources, whose dead-code gate would write a false `fail`) | `mission-review-report.md`, or the hand-written `mission-review.md` |
 | Retrospective | the `spk-gate-retrospective` skill (`spec-kitty retrospect create`) | `retrospective.yaml` |
 
 How the pipeline works:

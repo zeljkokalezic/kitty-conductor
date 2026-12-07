@@ -637,10 +637,14 @@ class Scheduler:
         key = (project, mission, phase)
         if key in self.dispatching:
             return None
-        if phase == "mission-review" and not self.spec_kitty_health.ok:  # recheck now: Retry after the fix works
+        # Without Python sources the agent skips `spec-kitty review`, so its pytest check doesn't apply.
+        python = phase != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
+                                                                      self.project_path(project))
+        needs_review_cmd = phase == "mission-review" and python
+        if needs_review_cmd and not self.spec_kitty_health.ok:  # recheck now: Retry after the fix works
             self._sk_checked = time.time()
             self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
-        if phase == "mission-review" and not self.spec_kitty_health.ok:
+        if needs_review_cmd and not self.spec_kitty_health.ok:
             # The agent would only hit the same refusal and fall back to a hand-written review.
             self.flag(project, mission, phase, f"spec-kitty: {self.spec_kitty_health.detail}, then Retry")
             return None
@@ -653,7 +657,7 @@ class Scheduler:
             return None
         self.dispatching.add(key)
         try:
-            prompt = pl.COMMAND[phase].format(mission=mission, brief=brief).strip()
+            prompt = pl.phase_prompt(phase, mission, brief, python)
             self.state.clear_flag(project, mission, phase)
             return self._start_run(project, mission, phase, phase, "primary", agent, self.project_path(project),
                                    prompt, {"phase": phase})

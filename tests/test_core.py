@@ -559,6 +559,27 @@ def test_hand_written_mission_review_counts(tmp_path):
     assert k.review_report(tmp_path, "m").name == "mission-review-report.md"
 
 
+def test_has_python_reads_tracked_sources(tmp_path):
+    import subprocess
+    git = lambda *a: subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+    git("init", "-q")
+    (tmp_path / "game.js").write_text("export {}")
+    git("add", ".")
+    assert not Kitty.has_python(tmp_path)
+    (tmp_path / "tool.py").write_text("x = 1")
+    git("add", ".")
+    assert Kitty.has_python(tmp_path)
+    assert Kitty.has_python(tmp_path / "missing")  # unknown: keep the spec-kitty review path
+
+
+def test_mission_review_prompt_without_python():
+    from conductor import pipeline as pl
+    plain = pl.phase_prompt("mission-review", "m", python=False)
+    assert "kitty-specs/m/mission-review.md" in plain and "do not run `spec-kitty review`" in plain
+    assert pl.phase_prompt("mission-review", "m") == pl.COMMAND["mission-review"].format(mission="m", brief="")
+    assert pl.phase_prompt("plan", "m", python=False) == "/spec-kitty.plan --mission m"
+
+
 def test_spec_kitty_health_needs_pytest_in_its_own_python(tmp_path, monkeypatch):
     from conductor import health
     import sys
