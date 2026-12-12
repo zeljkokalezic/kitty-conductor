@@ -118,7 +118,7 @@ class Snapshot:
 
 @dataclass
 class Action:
-    # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold
+    # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold | resume
     kind: str
     wp: str | None = None
     agent: str | None = None
@@ -174,8 +174,15 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 continue
             if not w.ready:
                 continue
-            # A rejected WP comes back as planned; spec-kitty then gives the implementer its fix-mode prompt.
-            kind, agent = ("rework" if w.cycles else "implement"), cfg.routing.implement
+            if cut_chat:
+                # a chat the limit cut off mid-answer: retry it before implementing past the unfinished answer
+                if run.agent in limited:
+                    actions.append(Action("hold", w.wp_id, run.agent))
+                    continue
+                kind, agent = "resume", run.agent
+            else:
+                # A rejected WP comes back as planned; spec-kitty then gives the implementer its fix-mode prompt.
+                kind, agent = ("rework" if w.cycles else "implement"), cfg.routing.implement
         elif w.lane in ("claimed", "in_progress"):
             if run is None:
                 continue  # claimed outside the conductor: leave it alone (dashboard offers Adopt)

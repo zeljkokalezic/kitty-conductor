@@ -720,6 +720,44 @@ def test_unconfirmed_phase_cut_off_by_the_limit_resumes_unless_approved():
     assert np_(st, approvals={"after:specify"}, latest={"specify": cut}).kind == "dispatch"
 
 
+def test_build_waits_for_a_limit_cut_answer_chat():
+    # answering a Decision Moment ("fix the findings, then build") spawns a phase chat; if the usage limit
+    # cut it off, the build must not start past the unfinished answer: held, then resumed as a chat
+    cut = run(id=9, role="plan", wp="plan", kind="chat", agent="claude", status="failed",
+              error="usage_limit_reached")
+    st = st_(**DESIGNED)
+    a = np_(st, latest={"plan": cut}, limited={"claude"})
+    assert (a.kind, a.phase, a.run_id) == ("hold", "plan", 9)
+    a = np_(st, latest={"plan": cut})
+    assert (a.kind, a.phase, a.run_id) == ("resume", "plan", 9)
+    # the earliest cut answer chat holds first, so later phases resume in order
+    a = np_(st, latest={"plan": cut, "analyze": run(id=10, role="analyze", wp="analyze", kind="chat",
+                                                    agent="claude", status="failed",
+                                                    error="usage_limit_reached")}, limited={"claude"})
+    assert (a.kind, a.phase, a.run_id) == ("hold", "plan", 9)
+    # a chat that ended normally, a human stop, or a non-chat run does not hold the build
+    replied = run(id=11, role="plan", wp="plan", kind="chat", agent="claude", summary="done")
+    killed = run(id=12, role="plan", wp="plan", kind="chat", agent="claude", status="killed",
+                 error="usage_limit_reached")
+    primary = run(id=13, role="plan", wp="plan", status="failed", error="usage_limit_reached")
+    for r in (replied, killed, primary):
+        assert np_(st, latest={"plan": r}).kind == "build"
+    # once a newer run replaced the cut chat (human retried or answered again), the build proceeds
+    newer = run(id=14, role="plan", wp="plan", kind="chat", agent="claude")
+    assert np_(st, latest={"plan": newer}).kind == "build"
+
+
+def test_planned_wp_retries_a_limit_cut_chat_before_implementing(cfg):
+    cut = run(id=9, role="implement", wp="WP01", kind="chat", agent="strata", status="failed",
+              error="usage_limit_reached")
+    s = snap(WPInfo("WP01", "planned", [], ready=True))
+    assert d(cfg, s, latest={"WP01": cut}, limited={"strata"}) == [("hold", "WP01", "strata")]
+    assert d(cfg, s, latest={"WP01": cut}) == [("resume", "WP01", "strata")]
+    # a chat that ended normally does not stop the implementer
+    replied = run(id=10, role="implement", wp="WP01", kind="chat", agent="strata", summary="ok")
+    assert d(cfg, s, latest={"WP01": replied}) == [("implement", "WP01", "strata")]
+
+
 def test_limit_cut_is_recorded_on_the_run(tmp_path):
     from conductor.runner import Runner
     st = State(tmp_path / "db")

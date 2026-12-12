@@ -28,7 +28,9 @@
   <div class="banner warn"><b>{{ act.phase }}:</b> {{ act.reason }}
     <a href="/m/{{ project }}/{{ mission }}/phase/{{ act.phase }}#chat">Reply →</a></div>
 {% elif act.kind == 'hold' %}
-  <div class="banner"><b>{{ act.phase }}:</b> paused, {{ act.reason }}.</div>
+  {# name the phase the mission is in, not the held run's phase: a completed phase's resumed chat
+     pauses the build, and "plan: paused" would read as the mission going backwards #}
+  <div class="banner"><b>{{ act.phase if act.phase == view.current else (view.current or act.phase) }}:</b> paused, {{ act.reason }}.</div>
 {% elif act.kind == 'complete' %}
   <div class="banner good"><b>Mission done.</b> Every phase through the retrospective is complete.</div>
 {% endif %}

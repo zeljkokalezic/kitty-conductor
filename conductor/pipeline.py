@@ -156,6 +156,18 @@ def limit_cut(phase: str, run, limited) -> PhaseAction | None:
     return PhaseAction("resume", phase, "usage limit reset: resuming", run.id)
 
 
+def answer_cut(latest, limited) -> PhaseAction | None:
+    """A design-phase chat the usage limit cut off mid-answer — the human said "fix the findings, then
+    build", the agent started and the limit stopped it: the build must not start past an unfinished answer,
+    so it is held while its agent is out of quota and resumed as a chat once the limit resets. A chat that
+    ended normally, a human stop (killed) or a non-chat run does not hold the build."""
+    for ph in DESIGN:
+        run = latest.get(ph)
+        if run is not None and run.kind == "chat" and run.hit_limit:
+            return limit_cut(ph, run, limited)
+    return None
+
+
 def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flags: dict,
                limited=frozenset()) -> PhaseAction:
     """What the mission needs next. `latest`/`nudges`/`flags` are keyed by phase name; `limited` holds the
@@ -174,6 +186,9 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         return PhaseAction("flag", origin if origin in PHASE_ROLES else phase,
                            f"{len(st.open_decisions)} open decision(s) need your answer")
     if phase == "build":
+        cut = answer_cut(latest, limited)
+        if cut:
+            return cut
         return PhaseAction("build", phase)
     i = PHASES.index(phase)
     prev = PHASES[i - 1] if i else None
