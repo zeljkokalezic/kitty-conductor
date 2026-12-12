@@ -95,6 +95,19 @@ python3 -m venv .venv
 Point a `conductor.yaml` at your project(s) and start the dashboard:
 
 ```bash
+./start.sh    # starts the server and follows its log; http://127.0.0.1:9300
+```
+
+`start.sh` strips any `ANTHROPIC_*`/`CLAUDE*` environment variables before
+launching, so agents it spawns never inherit a local-model base URL or auth
+from the calling shell. The server runs detached in its own session: **Ctrl+C**
+stops the log tail only, and `./stop.sh` stops the server. `./start.sh -d`
+starts it detached and returns immediately. Logs go to
+`.conductor/server.log`.
+
+Or run it directly:
+
+```bash
 .venv/bin/kitty-conductor serve --config conductor.yaml   # http://127.0.0.1:9300
 ```
 
