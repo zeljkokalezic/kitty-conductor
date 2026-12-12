@@ -260,6 +260,7 @@ class Scheduler:
         self.health: dict[str, health.Health] = {}
         self.spec_kitty_health = health.Health(True, "not checked yet")  # spec-kitty's own install
         self._sk_checked = 0.0
+        self._heartbeat_at = 0.0
         self.usage: dict[str, usage.Usage] = {}   # Claude plan limits per agent (newest of poll / run logs)
         self._polled: dict[str, usage.Usage] = {}  # by binary: the last `claude -p /usage` reading
         self.limited: set[str] = set()            # agents out of plan quota now: their ended runs are held
@@ -472,6 +473,12 @@ class Scheduler:
             enabled, _ = self.state.autopilot(p, m)
             if enabled:
                 await self.autopilot_step(p, m)
+        if time.time() - self._heartbeat_at >= 300:  # proof of life in server.log while the dashboard is quiet
+            self._heartbeat_at = time.time()
+            missions = sum(len(ms) for ms in self.missions.values())
+            active = len(self.state.runs(active=True, limit=500))
+            agents = ", ".join(f"{name}:{'ok' if h.ok else h.detail}" for name, h in self.health.items())
+            log.info("heartbeat: %d mission(s), %d active run(s), %s", missions, active, agents)
         self.next_tick_at = time.time() + self.cfg.limits.tick_seconds  # shown as the live countdown
         await self.bump()
 
