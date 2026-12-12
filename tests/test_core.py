@@ -720,6 +720,59 @@ def test_unconfirmed_phase_cut_off_by_the_limit_resumes_unless_approved():
     assert np_(st, approvals={"after:specify"}, latest={"specify": cut}).kind == "dispatch"
 
 
+def test_design_artifact_staleness_moves_the_mission_back():
+    st = st_(**DESIGNED)
+    assert pl.phase_done("tasks", st) and pl.phase_done("analyze", st)
+    # plan.md edited after tasks were finalized: tasks must run again
+    stale_t = st_(**DESIGNED, plan_mtime=10.0, tasks_mtime=5.0)
+    assert not pl.phase_done("tasks", stale_t) and pl.current_phase(stale_t) == "tasks"
+    # plan.md or tasks.md edited after the analysis report: analyze must run again
+    stale_a = st_(**DESIGNED, plan_mtime=8.0, tasks_mtime=10.0, analysis_mtime=5.0)
+    assert not pl.phase_done("analyze", stale_a) and pl.current_phase(stale_a) == "analyze"
+    stale_a2 = st_(**DESIGNED, plan_mtime=4.0, tasks_mtime=9.0, analysis_mtime=5.0)
+    assert not pl.phase_done("analyze", stale_a2)
+    # equal mtimes and a newest report are fresh; a remediation that re-ran analyze is fresh again
+    assert pl.phase_done("analyze", st_(**DESIGNED, plan_mtime=5.0, tasks_mtime=5.0, analysis_mtime=5.0))
+    fixed = st_(**DESIGNED, plan_mtime=8.0, tasks_mtime=10.0, analysis_mtime=12.0)
+    assert pl.phase_done("tasks", fixed) and pl.phase_done("analyze", fixed)
+
+
+def test_stale_phase_redispatches_ignoring_the_old_run():
+    ok = run(id=5, role="analyze", wp="analyze", agent="claude", summary="PHASE COMPLETE")
+    st = st_(**DESIGNED, plan_mtime=8.0, tasks_mtime=10.0, analysis_mtime=5.0)
+    # the old succeeded run predates the doc change: dispatch a fresh analyze instead of flagging it
+    assert (np_(st, approvals={"after:tasks"}, latest={"analyze": ok}).kind,
+            np_(st, approvals={"after:tasks"}, latest={"analyze": ok}).phase) == ("dispatch", "analyze")
+    # a failed re-run does not loop: it flags for the human instead
+    bad = run(id=6, role="analyze", wp="analyze", agent="claude", status="failed", error="boom")
+    assert np_(st, approvals={"after:tasks"}, latest={"analyze": bad}).kind == "flag"
+    # stale tasks re-dispatch too (gate: after:plan)
+    st_t = st_(**DESIGNED, plan_mtime=10.0, tasks_mtime=5.0)
+    t_ok = run(id=7, role="tasks", wp="tasks", agent="claude", summary="PHASE COMPLETE")
+    assert (np_(st_t, approvals={"after:plan"}, latest={"tasks": t_ok}).kind,
+            np_(st_t, approvals={"after:plan"}, latest={"tasks": t_ok}).phase) == ("dispatch", "tasks")
+    # not stale: the mission is in build
+    assert np_(st_(**DESIGNED)).kind == "build"
+
+
+def test_limit_cut_fix_chat_holds_before_a_stale_rerun():
+    # analyze is stale (docs changed) but the fix chat that edits them was cut off by the limit:
+    # the fix chat resumes first, and only then does the stale analyze re-run
+    cut = run(id=9, role="plan", wp="plan", kind="chat", agent="claude", status="failed",
+              error="usage_limit_reached")
+    ok = run(id=5, role="analyze", wp="analyze", agent="claude", summary="PHASE COMPLETE")
+    st = st_(**DESIGNED, plan_mtime=8.0, tasks_mtime=10.0, analysis_mtime=5.0)
+    latest = {"plan": cut, "analyze": ok}
+    a = np_(st, approvals={"after:tasks"}, latest=latest, limited={"claude"})
+    assert (a.kind, a.phase, a.run_id) == ("hold", "plan", 9)
+    a = np_(st, approvals={"after:tasks"}, latest=latest)
+    assert (a.kind, a.phase, a.run_id) == ("resume", "plan", 9)
+    # once the fix chat completed, the stale analyze re-dispatches
+    newer = run(id=10, role="plan", wp="plan", kind="chat", agent="claude", summary="fixed")
+    a = np_(st, approvals={"after:tasks"}, latest={"plan": newer, "analyze": ok})
+    assert (a.kind, a.phase) == ("dispatch", "analyze")
+
+
 def test_build_waits_for_a_limit_cut_answer_chat():
     # answering a Decision Moment ("fix the findings, then build") spawns a phase chat; if the usage limit
     # cut it off, the build must not start past the unfinished answer: held, then resumed as a chat

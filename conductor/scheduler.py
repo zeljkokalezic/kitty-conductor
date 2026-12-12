@@ -541,6 +541,11 @@ class Scheduler:
         if act.kind == "build":
             await self.build_step(project, mission)
         elif act.kind == "dispatch":
+            if pl.phase_stale(act.phase, view["status"]):
+                why = ("plan.md changed after the tasks were finalized" if act.phase == "tasks"
+                       else "plan.md or tasks.md changed since the last analysis report")
+                self.state.log(f"{why}: re-running {act.phase}", level="info",
+                               project=project, mission=mission, wp=act.phase)
             await self.dispatch_phase(project, mission, act.phase)
         elif act.kind == "flag":
             self.flag(project, mission, act.phase, act.reason)
@@ -569,10 +574,13 @@ class Scheduler:
         snap = await self.snapshot(project, mission)
         lanes = [] if snap.error else [w.lane for w in snap.wps]
         meta = self.kitty.meta(path, mission)
+        mt = lambda f: f.stat().st_mtime if f.exists() else 0.0  # noqa: E731 — staleness baseline per artifact
         return pl.MissionStatus(
             spec=pl.written(mdir / "spec.md"), plan=pl.written(mdir / "plan.md"),
             tasks=bool(lanes),  # finalize-tasks bootstraps WP status (design-status' own signal)
             analysis=(mdir / "analysis-report.md").exists(),
+            plan_mtime=mt(mdir / "plan.md"), tasks_mtime=mt(mdir / "tasks.md"),
+            analysis_mtime=mt(mdir / "analysis-report.md"),
             wps_total=len(lanes), wps_approved=sum(1 for l in lanes if l in ("approved", "done")),
             wps_done=sum(1 for l in lanes if l == "done"),
             accepted=bool(meta.get("accepted_by")),

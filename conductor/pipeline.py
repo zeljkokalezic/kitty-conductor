@@ -2,7 +2,9 @@
 
 Each phase is done when spec-kitty's own artifact for it exists (the same signals as
 `orchestrator-api design-status` for the design phases), so the conductor never keeps its own idea of
-where a mission is. Each phase runs spec-kitty's own command in a fresh agent session; `build` is the
+where a mission is — with one addition of its own: a design phase whose upstream doc changed after
+its artifact was written (remediation edits) is stale and runs again (`phase_stale`). Each phase runs
+spec-kitty's own command in a fresh agent session; `build` is the
 WP loop (`scheduler.decide`). `next_phase()` is pure, like `decide()`, and is unit-tested directly.
 """
 
@@ -89,6 +91,23 @@ class MissionStatus:
     # Phases whose artifact exists but whose conductor run didn't confirm completion (`PHASE COMPLETE`).
     # spec.md and plan.md appear early (scaffolds, drafts mid-interview), so the file alone isn't proof.
     unconfirmed: set[str] = field(default_factory=set)
+    # mtime of each design artifact (0.0 when missing): a phase whose upstream doc changed after its
+    # own artifact was written is stale and must run again (see phase_stale).
+    plan_mtime: float = 0.0
+    tasks_mtime: float = 0.0
+    analysis_mtime: float = 0.0
+
+
+def phase_stale(phase: str, st: MissionStatus) -> bool:
+    """True when a doc upstream of `phase` changed after the phase's own artifact was written, so the
+    phase must run again: tasks is stale when plan.md is newer than tasks.md, analyze when plan.md or
+    tasks.md is newer than the analysis report. Remediation edits ("fix the findings") hit exactly
+    this case. Equal mtimes are fresh; missing files count as 0.0."""
+    if phase == "tasks":
+        return st.tasks and st.tasks_mtime < st.plan_mtime
+    if phase == "analyze":
+        return st.analysis and (st.analysis_mtime < st.plan_mtime or st.analysis_mtime < st.tasks_mtime)
+    return False
 
 
 def phase_done(phase: str, st: MissionStatus) -> bool:
@@ -96,8 +115,8 @@ def phase_done(phase: str, st: MissionStatus) -> bool:
     return {
         "specify": st.spec,
         "plan": st.plan,
-        "tasks": st.tasks,
-        "analyze": st.analysis,
+        "tasks": st.tasks and not phase_stale("tasks", st),
+        "analyze": st.analysis and not phase_stale("analyze", st),
         "build": st.wps_total > 0 and st.wps_approved == st.wps_total,
         "accept": st.accepted or merged,
         "merge": merged,
@@ -156,15 +175,30 @@ def limit_cut(phase: str, run, limited) -> PhaseAction | None:
     return PhaseAction("resume", phase, "usage limit reset: resuming", run.id)
 
 
-def answer_cut(latest, limited) -> PhaseAction | None:
+def answer_cut(latest, limited, before: str | None = None) -> PhaseAction | None:
     """A design-phase chat the usage limit cut off mid-answer — the human said "fix the findings, then
-    build", the agent started and the limit stopped it: the build must not start past an unfinished answer,
-    so it is held while its agent is out of quota and resumed as a chat once the limit resets. A chat that
-    ended normally, a human stop (killed) or a non-chat run does not hold the build."""
+    build", the agent started and the limit stopped it: the mission must not move past an unfinished
+    answer, so it is held while its agent is out of quota and resumed as a chat once the limit resets.
+    Only chats on phases strictly before `before` (the current phase) count; the current phase's own
+    cut run is handled by limit_cut below. A chat that ended normally, a human stop (killed) or a
+    non-chat run does not hold anything."""
+    i = PHASES.index(before) if before in PHASES else len(PHASES)
     for ph in DESIGN:
+        if PHASES.index(ph) >= i:
+            continue
         run = latest.get(ph)
         if run is not None and run.kind == "chat" and run.hit_limit:
-            return limit_cut(ph, run, limited)
+            cut = limit_cut(ph, run, limited)
+            if cut:
+                # say the whole chain, not just the pause: the fix chat first, then analyze (the doc edits
+                # make it stale), and only then the build the mission was waiting on
+                label = LABELS.get(ph, ph)
+                tail = ("the build continues only after that, with Analyze re-running first if the plan "
+                        "or tasks changed")
+                cut.reason = (f"the {label} fix chat hit {run.agent}'s usage limit mid-answer; it resumes "
+                              f"automatically when the limit resets — {tail}" if cut.kind == "hold" else
+                              f"usage limit reset: resuming the {label} fix chat; {tail}")
+            return cut
     return None
 
 
@@ -185,10 +219,10 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         origin = st.open_decisions[0].get("origin") or phase
         return PhaseAction("flag", origin if origin in PHASE_ROLES else phase,
                            f"{len(st.open_decisions)} open decision(s) need your answer")
+    cut = answer_cut(latest, limited, phase)  # an unfinished fix chat on an earlier phase comes first
+    if cut:
+        return cut
     if phase == "build":
-        cut = answer_cut(latest, limited)
-        if cut:
-            return cut
         return PhaseAction("build", phase)
     i = PHASES.index(phase)
     prev = PHASES[i - 1] if i else None
@@ -202,6 +236,11 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
     gate = gate_for(phase, st, gates, approvals)
     if gate:
         return PhaseAction("gate", phase, gate)
+    if phase_stale(phase, st) and (run is None or run.status == "succeeded"):
+        # An upstream doc changed after this phase's artifact (remediation edits): run the phase again;
+        # the earlier run's outcome and questions are stale. A failed or killed re-run falls through to
+        # the flag below, so a failing re-run never loops.
+        return PhaseAction("dispatch", phase)
     if run is not None:
         # Our run for this phase ended and the phase isn't done. Phase commands are conversations (the
         # specify interview, analyze findings, accept verdicts): the agent stops to ask, so the human
