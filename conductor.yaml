@@ -1,67 +1,116 @@
-# Kitty Conductor configuration. Routing, limits and fallbacks can also be edited from /settings.
 projects:
-  - path: /mnt/data/experiments/saltline
-
+- path: /mnt/data/experiments/saltline
 agents:
-  claude-strata:              # Claude Code against the local model loaded in the Strata app
+  claude-strata:
     binary: claude-strata
-    health: strata            # don't dispatch unless a Strata model is loaded
-    max_parallel: 1           # one local model
+    health: strata
+    max_parallel: 1
   claude:
     binary: claude
     max_parallel: 2
-    fallback: claude-strata   # take over while claude is at its plan limit
-  antigravity:                # Antigravity CLI agent (adapter inferred from the binary)
+    fallback: antigravity
+  antigravity:
     binary: agy
     adapter: agy
     max_parallel: 1
-  claude-maya:              # Claude Code against the model loaded in Project Maya (fixed address/key)
+    fallback: claude-strata
+  claude-maya:
     binary: claude-maya
-    health: maya            # don't dispatch unless Maya's server has a model loaded
-    max_parallel: 1         # one local model
-
+    health: maya
+    max_parallel: 1
 routing:
   implement: claude-strata
-  review: claude              # should differ from implement; at its usage limit, claude's fallback
-                              # (even the implementer) reviews instead of holding the build
-
+  review: claude
 limits:
-  max_review_cycles: 3        # rejections before the WP is moved to blocked
-  max_nudges: 1               # session resumes before a WP is flagged for you
+  max_review_cycles: 3
   run_timeout_min: 60
   tick_seconds: 5
+  max_nudges: 1
   usage_poll_seconds: 60
-
-permissions:                  # no bypass flags: acceptEdits + explicit allowlists
+permissions:
   permission_mode: acceptEdits
-  # Each part of a compound command (; && |) must match an entry, so common read-only helpers are listed.
-  allowed_tools: [Read, Edit, Write, Glob, Grep, TodoWrite,
-                  "Bash(git *)", "Bash(npm *)", "Bash(npx *)", "Bash(node *)",
-                  "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
-                  "Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)",
-                  "Bash(diff *)", "Bash(jq *)", "Bash(echo *)", "Bash(printf *)", "Bash(pwd)", "Bash(test *)",
-                  "Bash(true)", "Bash(sed *)", "Bash(awk *)", "Bash(mkdir *)", "Bash(cp *)", "Bash(mv *)",
-                  "Bash(cd *)",
-                  "Bash(spec-kitty agent tasks status *)", "Bash(spec-kitty agent tasks mark-status *)",
-                  "Bash(spec-kitty agent tasks move-task * --to for_review*)",
-                  "Bash(spec-kitty agent tasks move-task * --to blocked*)"]
-  review_allowed_tools: [Read, Glob, Grep,
-                         "Bash(git log *)", "Bash(git diff *)", "Bash(git show *)", "Bash(git status *)",
-                         "Bash(git rev-parse *)", "Bash(git ls-files *)", "Bash(git blame *)",
-                         "Bash(npm test *)", "Bash(npm run *)", "Bash(npx *)", "Bash(node *)",
-                         "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
-                         "Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(sort *)", "Bash(uniq *)",
-                         "Bash(cut *)", "Bash(diff *)", "Bash(jq *)", "Bash(echo *)", "Bash(printf *)",
-                         "Bash(pwd)", "Bash(test *)", "Bash(true)", "Bash(sed -n *)", "Bash(awk *)", "Bash(cd *)",
-                         "Bash(spec-kitty agent tasks status *)",
-                         "Bash(spec-kitty agent tasks move-task * --to approved*)",
-                         "Bash(spec-kitty agent tasks move-task * --to planned*)"]
-
-policy:                       # recorded by spec-kitty on every transition (orchestrator-api --policy)
+  allowed_tools:
+  - Read
+  - Edit
+  - Write
+  - Glob
+  - Grep
+  - TodoWrite
+  - Bash(git *)
+  - Bash(npm *)
+  - Bash(npx *)
+  - Bash(node *)
+  - Bash(ls *)
+  - Bash(cat *)
+  - Bash(head *)
+  - Bash(tail *)
+  - Bash(wc *)
+  - Bash(grep *)
+  - Bash(rg *)
+  - Bash(find *)
+  - Bash(sort *)
+  - Bash(uniq *)
+  - Bash(cut *)
+  - Bash(diff *)
+  - Bash(jq *)
+  - Bash(echo *)
+  - Bash(printf *)
+  - Bash(pwd)
+  - Bash(test *)
+  - Bash(true)
+  - Bash(sed *)
+  - Bash(awk *)
+  - Bash(mkdir *)
+  - Bash(cp *)
+  - Bash(mv *)
+  - Bash(cd *)
+  - Bash(spec-kitty agent tasks status *)
+  - Bash(spec-kitty agent tasks mark-status *)
+  - Bash(spec-kitty agent tasks move-task * --to for_review*)
+  - Bash(spec-kitty agent tasks move-task * --to blocked*)
+  review_allowed_tools:
+  - Read
+  - Glob
+  - Grep
+  - Bash(git log *)
+  - Bash(git diff *)
+  - Bash(git show *)
+  - Bash(git status *)
+  - Bash(git rev-parse *)
+  - Bash(git ls-files *)
+  - Bash(git blame *)
+  - Bash(npm test *)
+  - Bash(npm run *)
+  - Bash(npx *)
+  - Bash(node *)
+  - Bash(ls *)
+  - Bash(cat *)
+  - Bash(head *)
+  - Bash(tail *)
+  - Bash(wc *)
+  - Bash(grep *)
+  - Bash(rg *)
+  - Bash(find *)
+  - Bash(sort *)
+  - Bash(uniq *)
+  - Bash(cut *)
+  - Bash(diff *)
+  - Bash(jq *)
+  - Bash(echo *)
+  - Bash(printf *)
+  - Bash(pwd)
+  - Bash(test *)
+  - Bash(true)
+  - Bash(sed -n *)
+  - Bash(awk *)
+  - Bash(cd *)
+  - Bash(spec-kitty agent tasks status *)
+  - Bash(spec-kitty agent tasks move-task * --to approved*)
+  - Bash(spec-kitty agent tasks move-task * --to planned*)
+policy:
   orchestrator_id: kitty-conductor
   approval_mode: allowlist
   sandbox_mode: workspace_write
   network_mode: enabled
-
-data_dir: .conductor          # sqlite db, run logs, review feedback
+data_dir: .conductor
 port: 9300
