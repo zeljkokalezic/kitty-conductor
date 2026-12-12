@@ -2,8 +2,8 @@
 
 Each phase is done when spec-kitty's own artifact for it exists (the same signals as
 `orchestrator-api design-status` for the design phases), so the conductor never keeps its own idea of
-where a mission is — with one addition of its own: a design phase whose upstream doc changed after
-its artifact was written (remediation edits) is stale and runs again (`phase_stale`). Each phase runs
+where a mission is — with one addition of its own: a design phase whose upstream doc changed after it
+last ran (remediation edits) is stale and runs again (`phase_stale`). Each phase runs
 spec-kitty's own command in a fresh agent session; `build` is the
 WP loop (`scheduler.decide`). `next_phase()` is pure, like `decide()`, and is unit-tested directly.
 """
@@ -96,17 +96,24 @@ class MissionStatus:
     plan_mtime: float = 0.0
     tasks_mtime: float = 0.0
     analysis_mtime: float = 0.0
+    # start time of the last *succeeded* conductor run of tasks / analyze (0.0 when there is none):
+    # a phase that re-ran is fresh from its own run even when the agent verified and rewrote nothing.
+    tasks_run_at: float = 0.0
+    analyze_run_at: float = 0.0
 
 
 def phase_stale(phase: str, st: MissionStatus) -> bool:
-    """True when a doc upstream of `phase` changed after the phase's own artifact was written, so the
-    phase must run again: tasks is stale when plan.md is newer than tasks.md, analyze when plan.md or
-    tasks.md is newer than the analysis report. Remediation edits ("fix the findings") hit exactly
-    this case. Equal mtimes are fresh; missing files count as 0.0."""
+    """True when a doc upstream of `phase` changed after the phase last ran, so the phase must run
+    again: tasks is stale when plan.md is newer than the later of tasks.md and the last succeeded tasks
+    run, analyze when plan.md or tasks.md is newer than the later of the analysis report and the last
+    succeeded analyze run. Remediation edits ("fix the findings") hit exactly this case — and the
+    re-run that follows makes the phase fresh again even when the agent only verifies and changes no
+    files, so the comparison never loops. Equal timestamps are fresh; missing files count as 0.0."""
     if phase == "tasks":
-        return st.tasks and st.tasks_mtime < st.plan_mtime
+        return st.tasks and st.plan_mtime > max(st.tasks_mtime, st.tasks_run_at)
     if phase == "analyze":
-        return st.analysis and (st.analysis_mtime < st.plan_mtime or st.analysis_mtime < st.tasks_mtime)
+        ran = max(st.analysis_mtime, st.analyze_run_at)
+        return st.analysis and (st.plan_mtime > ran or st.tasks_mtime > ran)
     return False
 
 

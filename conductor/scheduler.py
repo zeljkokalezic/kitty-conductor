@@ -655,12 +655,16 @@ class Scheduler:
         lanes = [] if snap.error else [w.lane for w in snap.wps]
         meta = self.kitty.meta(path, mission)
         mt = lambda f: f.stat().st_mtime if f.exists() else 0.0  # noqa: E731 — staleness baseline per artifact
+        def ran(ph):  # start of the phase's last succeeded run: a phase that re-ran is fresh from it
+            r = self.state.current_run(project, mission, ph)
+            return r.started_at if r and r.status == "succeeded" else 0.0
         return pl.MissionStatus(
             spec=pl.written(mdir / "spec.md"), plan=pl.written(mdir / "plan.md"),
             tasks=bool(lanes),  # finalize-tasks bootstraps WP status (design-status' own signal)
             analysis=(mdir / "analysis-report.md").exists(),
             plan_mtime=mt(mdir / "plan.md"), tasks_mtime=mt(mdir / "tasks.md"),
             analysis_mtime=mt(mdir / "analysis-report.md"),
+            tasks_run_at=ran("tasks"), analyze_run_at=ran("analyze"),
             wps_total=len(lanes), wps_approved=sum(1 for l in lanes if l in ("approved", "done")),
             wps_done=sum(1 for l in lanes if l == "done"),
             accepted=bool(meta.get("accepted_by")),

@@ -56,6 +56,7 @@ def test_for_review_goes_to_reviewer(cfg):
     assert d(cfg, s, {"WP01": run(outcome={"status": "done"})}) == [("review", "WP01", "claude")]
 
 
+
 def test_run_ended_without_hand_off_nudges_then_conductor_submits(cfg):
     s = snap(WPInfo("WP01", "in_progress", []))
     assert d(cfg, s, {"WP01": run()}) == [("nudge", "WP01", "strata")]
@@ -753,6 +754,21 @@ def test_stale_phase_redispatches_ignoring_the_old_run():
             np_(st_t, approvals={"after:plan"}, latest={"tasks": t_ok}).phase) == ("dispatch", "tasks")
     # not stale: the mission is in build
     assert np_(st_(**DESIGNED)).kind == "build"
+
+
+def test_a_succeeded_re_run_refreshes_staleness_even_if_it_writes_nothing():
+    # Remediation edits plan.md after tasks were finalized; the tasks re-run only verifies (it
+    # changes no files, so tasks.md keeps its old mtime). The succeeded run is the newer baseline,
+    # so tasks is fresh and the conductor must not dispatch it again — no re-run loop.
+    st = st_(**DESIGNED, plan_mtime=10.0, tasks_mtime=5.0, tasks_run_at=11.0, analysis_mtime=11.0)
+    assert pl.phase_done("tasks", st)
+    assert np_(st, approvals={"after:plan"}).kind == "build"
+    # analyze is refreshed by its own succeeded run too
+    st_a = st_(**DESIGNED, plan_mtime=8.0, tasks_mtime=10.0, analysis_mtime=5.0, analyze_run_at=11.0)
+    assert pl.phase_done("analyze", st_a)
+    # a run that started before the doc edit (its result already covers the old doc) refreshes nothing
+    assert not pl.phase_done("tasks", st_(**DESIGNED, plan_mtime=10.0, tasks_mtime=5.0, tasks_run_at=9.0))
+    assert not pl.phase_done("analyze", st_(**DESIGNED, plan_mtime=10.0, analysis_mtime=5.0, analyze_run_at=9.0))
 
 
 def test_limit_cut_fix_chat_holds_before_a_stale_rerun():
