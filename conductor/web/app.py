@@ -7,10 +7,11 @@ import contextlib
 import json
 import re
 import time
+import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
@@ -32,6 +33,50 @@ _MD = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table"
 
 # spec-kitty's control markers on a line of their own (WAITING_FOR_DISCOVERY_INPUT, …): not for the human.
 _MARKER = re.compile(r"^[ \t]*[A-Z]+(?:_[A-Z]+){2,}[ \t]*$", re.M)
+
+UPLOAD_MAX_BYTES = 25 * 1024 * 1024   # per file
+UPLOAD_MAX_FILES = 8                  # per message
+_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _safe_segment(value: str) -> str | None:
+    """A project/mission/WP/phase name safe to use as one path component (form values are user input)."""
+    return value if _SEGMENT.fullmatch(value or "") else None
+
+
+def _safe_filename(name: str | None) -> str:
+    """The uploaded file's own name, made safe for a filename: the path stays inside the uploads dir."""
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", Path(name or "").name.strip())[:120]
+    return clean.strip("._") or "file"
+
+
+async def _save_uploads(root: Path, project: str, mission: str, key: str,
+                        files: list[UploadFile]) -> list[dict]:
+    """Store attachments under <data>/uploads/<project>/<mission>/<key>/; returns DB/prompt records."""
+    if len(files) > UPLOAD_MAX_FILES:
+        raise HTTPException(400, f"too many files (max {UPLOAD_MAX_FILES} per message)")
+    folder = root / project / mission / key
+    folder.mkdir(parents=True, exist_ok=True)
+    saved: list[dict] = []
+    written: list[Path] = []
+    try:
+        for f in files:
+            raw = await f.read(UPLOAD_MAX_BYTES + 1)   # cap + 1 tells us it is too big without buffering all
+            if len(raw) > UPLOAD_MAX_BYTES:
+                raise HTTPException(400, f"{_safe_filename(f.filename)} is over "
+                                         f"{UPLOAD_MAX_BYTES // 1024 // 1024} MiB")
+            name = _safe_filename(f.filename)
+            dest = folder / f"{uuid.uuid4().hex[:8]}-{name}"
+            dest.write_bytes(raw)
+            written.append(dest)
+            saved.append({"name": name, "path": str(dest.resolve()),
+                          "rel": dest.relative_to(root).as_posix(),
+                          "size": len(raw), "type": f.content_type or ""})
+    except BaseException:
+        for p in written:
+            p.unlink(missing_ok=True)
+        raise
+    return saved
 
 
 def with_html(item: dict | None) -> dict | None:
@@ -101,6 +146,7 @@ def _dur(sec: float | None) -> str:
 
 def create_app(cfg_path: Path) -> FastAPI:
     cfg = config_mod.load(cfg_path)
+    upload_root = (cfg.data_dir / "uploads").resolve()
     state = State(cfg.data_dir / "conductor.db")
     kitty = Kitty(cfg.spec_kitty)
     runner = Runner(state, cfg.data_dir)
@@ -228,7 +274,11 @@ def create_app(cfg_path: Path) -> FastAPI:
                 d["recommended"] = recommended_option(cur.summary if cur else "", d["options"])
                 # Answered and the agent is on it (or the answer is queued): show that, not the options again.
                 d["sent"] = bool(cur and cur.active) or any(d["decision_id"] in t for t in pending)
-        return {"messages": list(reversed(state.messages(project=project, mission=mission, wp=wp, limit=20))),
+        messages = state.messages(project=project, mission=mission, wp=wp, limit=20)
+        for m in messages:  # attachments: the chip links to the stored file (what the agent received)
+            for f in m.get("files") or []:
+                f["url"] = "/uploads/" + f.get("rel", "")
+        return {"messages": list(reversed(messages)),
                 "services": svcs, "agent_busy": bool(cur and cur.active), "has_session": bool(cur),
                 "flag": state.flags(project, mission).get(wp), "decisions": decisions}
 
@@ -306,6 +356,14 @@ def create_app(cfg_path: Path) -> FastAPI:
             artifact=_artifact(project, mission, phase), artifact_name=pl.ARTIFACT[phase], open_decisions=open_d,
             answered=answered, gate=gate if gate_here else None, gate_label=pl.gate_label(gate) if gate_here else None,
             dry_run=dry_run, meta=meta, command=pl.phase_prompt(phase, mission, "<brief>", python)))
+
+    @app.get("/uploads/{path:path}")
+    async def upload_file(path: str):
+        """The stored attachment itself, for the chip the human clicks (what the agent was told to read)."""
+        p = (upload_root / path).resolve()
+        if upload_root not in p.parents or not p.is_file():  # no escaping the uploads dir
+            raise HTTPException(404)
+        return FileResponse(p, headers={"Content-Disposition": f'inline; filename="{p.name}"'})
 
     @app.post("/api/approve")
     async def api_approve(project: str = Form(...), mission: str = Form(...), gate: str = Form(...)):
@@ -548,16 +606,30 @@ def create_app(cfg_path: Path) -> FastAPI:
 
     @app.post("/api/message")
     async def api_message(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
-                          text: str = Form(...), context: str = Form("")):
+                          text: str = Form(""), context: str = Form(""),
+                          files: list[UploadFile] | None = File(None)):
         _check(project)
+        if not _safe_segment(mission) or not _safe_segment(wp):
+            return fail("bad mission or work package name")
         text = text.strip()
         if text and context:
             text = context + text
-        if not text:
+        files = [f for f in (files or []) if f.filename]  # an empty file input still posts a nameless part
+        if not text.strip() and not files:
             return fail("empty message")
         if not state.runs(project=project, mission=mission, wp=wp, limit=1):
             return fail("no agent has worked on this WP yet: dispatch one first")
-        state.add_message(project, mission, wp, text[:20000])
+        saved = []
+        if files:  # save only once delivery is possible, so a failed post never leaves stray uploads
+            try:
+                saved = await _save_uploads(upload_root, project, mission, wp, files)
+            except HTTPException as e:
+                return fail(str(e.detail), e.status_code)
+            except OSError as e:
+                return fail(f"could not save the file: {e}", 500)
+            if not saved and not text.strip():
+                return fail("empty message")
+        state.add_message(project, mission, wp, text[:20000], files=saved)
         asyncio.create_task(sched.deliver_messages())  # right away if the agent is idle
         await sched.bump()
         return ok()

@@ -13,6 +13,7 @@ that ended without handing the WP on, and flags or blocks what needs a human. It
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -283,13 +284,19 @@ class Scheduler:
     def adapter(self, agent: str) -> ClaudeAdapter:
         return ClaudeAdapter(self.cfg.agents[agent], self.cfg.permissions)
 
-    def sandbox(self, project: str, mission: str, run_id: int, role: str = "implement") -> Sandbox:
+    def sandbox(self, project: str, mission: str, run_id: int, role: str = "implement",
+                key: str | None = None) -> Sandbox:
         scratch = self.cfg.data_dir / "scratch" / str(run_id)
+        # Files the human attached to a message for this WP (or phase): readable, never writable.
+        uploads = self.cfg.data_dir / "uploads" / project / mission / key if key else None
+        extra = [uploads] if uploads and uploads.is_dir() else []
         if role in pl.PHASE_ROLES:  # phases write kitty-specs/ (through spec-kitty) from the project root
             # Close-out phases audit the whole mission, including review cycles the conductor kept outside it.
             records = self.reviews_dir / project / mission
-            return Sandbox(read_only=[records] if role in pl.CLOSEOUT and records.is_dir() else [], scratch=scratch)
-        return Sandbox(read_only=[self.kitty.mission_dir(self.project_path(project), mission)], scratch=scratch)
+            return Sandbox(read_only=[*extra, *([records] if role in pl.CLOSEOUT and records.is_dir() else [])],
+                           scratch=scratch)
+        return Sandbox(read_only=[*extra, self.kitty.mission_dir(self.project_path(project), mission)],
+                       scratch=scratch)
 
     def policy(self, agent: str) -> dict:
         return self.cfg.policy.for_agent(agent)
@@ -842,21 +849,29 @@ class Scheduler:
                 return fail(f"could not reopen the blocked WP ({e.code}): {e.message[:200]}")
             self.invalidate(project, mission)
         self.state.clear_flag(project, mission, wp)
-        text = "\n\n".join(m["text"] for m in msgs)
+        human = "\n\n".join(m["text"] for m in msgs)
+        files = [f for m in msgs for f in (m.get("files") or [])]
+        # The prompt names the uploaded files' absolute paths; the human-facing message stays as typed.
+        text = human
+        if files:
+            text += ("\n\n" if text else "") + "Attached files (uploaded by the human; read them at these paths):\n"
+            text += "\n".join(f"- {f['path']}" for f in files)
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind="chat",
                                     parent_id=parent.id, agent=parent.agent, session_id=parent.session_id,
                                     workspace=parent.workspace, prompt_file=parent.prompt_file,
                                     meta={**parent.info, "message": text})
         ok = self._launch(run_id, self.adapter(parent.agent).resume(
             parent.role, CHAT_PROMPT.format(message=text, service=SERVICE_BIN), Path(parent.workspace),
-            parent.session_id, self.sandbox(project, mission, run_id, parent.role)))
+            parent.session_id, self.sandbox(project, mission, run_id, parent.role, wp)))
         for m in msgs:
             self.state.update_message(m["id"], status="sent" if ok else "failed", run_id=run_id, sent_at=time.time())
-        self.state.log(f"you → {parent.agent} (run {run_id}): {_one_line(text, 160)}",
+        self.state.log(f"you → {parent.agent} (run {run_id}): {_one_line(human, 160)}"
+                       f"{f' [+{len(files)} file(s)]' if files else ''}",
                        project=project, mission=mission, wp=wp)
         if parent.role in ("implement", "review"):  # the Activity Log belongs to WPs
             await self.history(project, mission, wp, "owner", f"Owner to {parent.agent} via the Kitty Conductor "
-                                                              f"dashboard (run {run_id}): {_one_line(text, 600)}")
+                                                              f"dashboard (run {run_id}): {_one_line(human, 600)}"
+                                                              f"{f' [{len(files)} file(s) attached]' if files else ''}")
         await self.bump()
 
     # ---- activity log --------------------------------------------------------
@@ -946,7 +961,7 @@ class Scheduler:
                                     parent_id=parent_id, agent=agent, session_id=sid, workspace=str(workspace),
                                     prompt_file=meta.get("prompt_path"), meta=meta)
         ok = self._launch(run_id, self.adapter(agent).start(role, prompt, workspace, sid,
-                                                            self.sandbox(project, mission, run_id, role)))
+                                                            self.sandbox(project, mission, run_id, role, wp)))
         self.state.log(f"{kind} → {agent} (run #{run_id})" if ok else f"{kind} → {agent}: failed to start",
                        level="info" if ok else "error", project=project, mission=mission, wp=wp)
         return run_id
@@ -1046,7 +1061,7 @@ class Scheduler:
             prompt = NUDGE_PROMPT.format(wp=wp, lane=lane, problem=problem, finish=FINISH[parent.role])
         self._launch(run_id, self.adapter(parent.agent).resume(parent.role, prompt, Path(parent.workspace),
                                                                parent.session_id,
-                                                               self.sandbox(project, mission, run_id, parent.role)))
+                                                               self.sandbox(project, mission, run_id, parent.role, wp)))
         self.state.log(f"nudged {parent.agent} (run #{run_id}): {problem[:120]}",
                        project=project, mission=mission, wp=wp)
         return run_id

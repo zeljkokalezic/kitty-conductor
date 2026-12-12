@@ -22,9 +22,13 @@
   <div class="chat-note waiting">The agent replied and is waiting for you. Its reply is the last message in the transcript above.</div>
 {% endif %}
 {% for m in pending %}
-  <div class="chat-note">Queued{{ ' (sent when the current run ends)' if agent_busy }}: <span class="pre-wrap">{{ m.text }}</span></div>
+  <div class="chat-note">Queued{{ ' (sent when the current run ends)' if agent_busy }}: <span class="pre-wrap">{{ m.text }}</span>
+    {% for f in m.files %}<a class="file-chip" href="{{ f.url }}" target="_blank" rel="noopener" title="{{ f.type }} · {{ f.size }} bytes">{{ f.name }}</a>{% endfor %}
+  </div>
 {% endfor %}
 {% for m in failed[-2:] %}
-  <div class="chat-note bad">Not delivered: {{ m.error }}</div>
+  <div class="chat-note bad">Not delivered: {{ m.error }}
+    {% for f in m.files %}<a class="file-chip" href="{{ f.url }}" target="_blank" rel="noopener">{{ f.name }}</a>{% endfor %}
+  </div>
 {% endfor %}
 {% if decisions %}{% with open_decisions=decisions, phase=wp %}{% include "_decisions.html" %}{% endwith %}{% endif %}

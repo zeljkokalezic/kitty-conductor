@@ -203,6 +203,36 @@ document.addEventListener("keydown", (e) => {
 });
 if (location.hash === "#chat") document.querySelector(".composer textarea")?.focus();
 
+// ---- composer attachments -------------------------------------------------------
+// Show the chosen files, accept drag-and-drop onto the composer, and clear the list on reset after a send.
+function paintAttachments(input) {
+  const box = input.form?.querySelector(".attach-list");
+  if (!box) return;
+  const names = [...(input.files || [])].map((f) => f.name);
+  box.hidden = names.length === 0;
+  box.textContent = names.length
+    ? `${names.length} file${names.length === 1 ? "" : "s"}: ${names.join(", ")}`
+    : "";
+}
+
+for (const form of document.querySelectorAll("form.composer")) {
+  const input = form.querySelector("input[type=file]");
+  if (!input) continue;
+  input.addEventListener("change", () => paintAttachments(input));
+  form.addEventListener("reset", () => paintAttachments(input));
+  form.addEventListener("dragover", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); form.classList.add("drop"); }
+  });
+  form.addEventListener("dragleave", () => form.classList.remove("drop"));
+  form.addEventListener("drop", (e) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    form.classList.remove("drop");
+    input.files = e.dataTransfer.files;
+    paintAttachments(input);
+  });
+}
+
 // ---- Mermaid diagrams in Markdown (```mermaid blocks in specs, plans and agent messages) ----------------
 // The library (vendored, ~3.5 MB) loads only on pages that have a diagram. Rendering is "strict": no
 // scripts, no clicks, HTML labels sanitized. The source stays one click away ("source").

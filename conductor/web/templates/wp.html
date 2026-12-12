@@ -26,14 +26,10 @@
     {% endif %}
     <div class="chat" id="chat">
       <div data-src="/p/wp/{{ project }}/{{ mission }}/{{ wp }}/chat"></div>
-      <form data-api data-reset action="/api/message" class="composer">
-        <input type="hidden" name="project" value="{{ project }}">
-        <input type="hidden" name="mission" value="{{ mission }}">
-        <input type="hidden" name="wp" value="{{ wp }}">
-        <textarea name="text" rows="2" placeholder="Message the agent, e.g. “start the dev server so I can playtest” or “playtest done, all good”"></textarea>
-        <button>Send</button>
-      </form>
-      <div class="muted small">Resumes the agent's own session with your message (⌘/Ctrl+Enter sends). A busy agent gets it when its current run ends.</div>
+      {% with wp=wp, rows=2, placeholder="Message the agent, e.g. “start the dev server so I can playtest” or “playtest done, all good”" %}
+      {% include "_composer.html" %}
+      {% endwith %}
+      <div class="muted small">Resumes the agent's own session with your message (⌘/Ctrl+Enter sends). A busy agent gets it when its current run ends. Files you attach are saved where the agent can read them.</div>
     </div>
   </section>
 

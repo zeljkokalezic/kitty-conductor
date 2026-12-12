@@ -24,14 +24,10 @@
     {% endif %}
     <div class="chat" id="chat">
       <div data-src="/p/wp/{{ project }}/{{ mission }}/{{ phase }}/chat"></div>
-      <form data-api data-reset action="/api/message" class="composer">
-        <input type="hidden" name="project" value="{{ project }}">
-        <input type="hidden" name="mission" value="{{ mission }}">
-        <input type="hidden" name="wp" value="{{ phase }}">
-        <textarea name="text" rows="2" placeholder="Answer the agent, or ask for changes (“make the spec cover offline mode too”)"></textarea>
-        <button>Send</button>
-      </form>
-      <div class="muted small">Resumes this phase's agent session with your message (⌘/Ctrl+Enter sends).</div>
+      {% with wp=phase, rows=2, placeholder="Answer the agent, or ask for changes (“make the spec cover offline mode too”)" %}
+      {% include "_composer.html" %}
+      {% endwith %}
+      <div class="muted small">Resumes this phase's agent session with your message (⌘/Ctrl+Enter sends). Files you attach are saved where the agent can read them.</div>
     </div>
   </section>
   <section class="wp-pane wp-right">

@@ -416,6 +416,130 @@ def test_message_resumes_agent_session_and_reopens_blocked_wp(tmp_path, cfg):
     assert [m["status"] for m in st.messages(wp="WP05")][0] == "pending"
 
 
+def test_messages_files_column_migrates_and_round_trips(tmp_path):
+    import sqlite3
+    db = tmp_path / "db"
+    old = sqlite3.connect(db)
+    # An old database: messages exists without the files column.
+    old.executescript("""CREATE TABLE messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+      text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', run_id INTEGER, error TEXT,
+      created_at REAL NOT NULL, sent_at REAL);""")
+    old.close()
+    st = State(db)
+    st.add_message("p", "m", "WP05", "look at this", files=[{"name": "shot.png", "path": "/x/shot.png",
+                                                             "rel": "p/m/WP05/shot.png", "size": 3, "type": "image/png"}])
+    row = st.messages(wp="WP05")[0]
+    assert row["files"][0]["name"] == "shot.png" and row["text"] == "look at this"
+    st.add_message("p", "m", "WP05", "no files here")
+    assert st.messages(wp="WP05")[0]["files"] == []
+
+
+def test_message_files_are_named_in_the_resumed_prompt(tmp_path, cfg):
+    import asyncio
+    from conductor.health import Health
+    from conductor.kitty import Kitty
+    from conductor.runner import Runner
+    from conductor.scheduler import Scheduler
+    cfg.data_dir = tmp_path / "data"
+    st = State(tmp_path / "db")
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
+    sch.health = {"strata": Health(True, "ok"), "claude": Health(True, "ok")}
+    prev = st.add_run(project="p", mission="m", wp="WP05", role="implement", agent="strata",
+                      session_id="sess-1", workspace=str(tmp_path))
+    st.update_run(prev, status="succeeded")
+
+    async def fake_snapshot(project, mission):
+        return snap(WPInfo("WP05", "in_progress", []))
+    sch.snapshot = fake_snapshot
+    sch.project_path = lambda project: tmp_path
+    sch.kitty.add_history = lambda *a: {}
+    launched = []
+    sch._launch = lambda run_id, launch: launched.append(launch) or True
+
+    up = cfg.data_dir / "uploads" / "p" / "m" / "WP05"
+    up.mkdir(parents=True)
+    shot = up / "shot.png"
+    shot.write_bytes(b"png")
+    st.add_message("p", "m", "WP05", "here is the screenshot",
+                   files=[{"name": "shot.png", "path": str(shot.resolve()), "rel": "p/m/WP05/shot.png",
+                           "size": 3, "type": "image/png"}])
+    asyncio.run(sch.deliver_messages())
+
+    assert "here is the screenshot" in launched[0].stdin
+    assert str(shot.resolve()) in launched[0].stdin  # the agent is told the exact path to read
+    assert str(up) in launched[0].argv               # and the uploads dir is added to its sandbox
+
+
+def test_sandbox_lists_the_upload_dir_for_the_key(tmp_path, cfg):
+    from conductor.kitty import Kitty
+    from conductor.runner import Runner
+    from conductor.scheduler import Scheduler
+    cfg.data_dir = tmp_path / "data"
+    st = State(tmp_path / "db")
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
+    sch.project_path = lambda project: tmp_path
+    proj = cfg.projects[0].name
+    up = cfg.data_dir / "uploads" / proj / "m" / "WP05"
+    up.mkdir(parents=True)
+    assert up in sch.sandbox(proj, "m", 1, "implement", key="WP05").read_only
+    assert not any("uploads" in str(p) for p in sch.sandbox(proj, "m", 1, "implement").read_only)
+
+
+def test_upload_message_endpoint_stores_and_serves_files(tmp_path):
+    import yaml
+    from fastapi.testclient import TestClient
+    from conductor.web.app import create_app
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".kittify").mkdir()
+    cfg_path = tmp_path / "conductor.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "projects": [{"path": str(proj)}],
+        "agents": {"strata": {"binary": "claude-strata"}, "claude": {"binary": "claude"}},
+        "routing": {"implement": "strata", "review": "claude"},
+        "data_dir": str(tmp_path / "data"),
+    }))
+    app = create_app(cfg_path)
+    st = app.state.sched.state
+    prev = st.add_run(project=proj.name, mission="m", wp="WP05", role="implement", agent="strata",
+                      session_id="s", workspace=str(tmp_path))
+    st.update_run(prev, status="succeeded")
+    client = TestClient(app)
+
+    r = client.post("/api/message",
+                    data={"project": proj.name, "mission": "m", "wp": "WP05", "text": "see the log"},
+                    files=[("files", ("note.txt", b"hello", "text/plain"))])
+    assert r.status_code == 200 and r.json()["ok"]
+    row = st.messages(project=proj.name, mission="m", wp="WP05")[0]
+    assert row["files"][0]["name"] == "note.txt"
+    stored = Path(row["files"][0]["path"])
+    assert stored.read_bytes() == b"hello"
+    got = client.get("/uploads/" + row["files"][0]["rel"])
+    assert got.status_code == 200 and got.content == b"hello"
+    assert client.get("/uploads/../../conductor.yaml").status_code in (400, 404)
+
+    # a browser posts an empty file input as a part with filename="" and no bytes: not an attachment
+    # (built by hand: httpx omits an empty filename, which is not what a browser sends)
+    def browser_post(text):
+        b = "BOUNDARY"
+        fields = "".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                         for k, v in {"project": proj.name, "mission": "m", "wp": "WP05", "text": text}.items())
+        body = (fields + f'--{b}\r\nContent-Disposition: form-data; name="files"; filename=""\r\n'
+                f'Content-Type: application/octet-stream\r\n\r\n\r\n--{b}--\r\n').encode()
+        return client.post("/api/message", content=body,
+                           headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+
+    r = browser_post("just text")
+    assert r.status_code == 200 and r.json()["ok"]
+    row = st.messages(project=proj.name, mission="m", wp="WP05")[0]  # newest first
+    assert row["text"] == "just text" and not row["files"]
+    r = browser_post("")
+    assert not r.json()["ok"] and "empty" in r.json()["error"]
+    assert len(st.messages(project=proj.name, mission="m", wp="WP05")) == 2
+
+
 # ---- mission pipeline -------------------------------------------------------------------------
 from conductor import pipeline as pl
 from conductor.config import Gates

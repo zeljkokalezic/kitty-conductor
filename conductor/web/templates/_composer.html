@@ -1,0 +1,14 @@
+{% with wp=wp, rows=rows|default(2), placeholder=placeholder|default(''), label=label|default('Send') %}
+<form data-api data-reset action="/api/message" class="composer" enctype="multipart/form-data">
+  <input type="hidden" name="project" value="{{ project }}">
+  <input type="hidden" name="mission" value="{{ mission }}">
+  <input type="hidden" name="wp" value="{{ wp }}">
+  <label class="attach" title="Attach files (or drop them on the composer)">
+    <span aria-hidden="true">📎</span>
+    <input type="file" name="files" multiple aria-label="Attach files">
+  </label>
+  <textarea name="text" rows="{{ rows }}" placeholder="{{ placeholder }}"></textarea>
+  <button>{{ label }}</button>
+  <div class="attach-list muted small" hidden></div>
+</form>
+{% endwith %}

@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS messages (       -- what you typed to an agent from t
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
   text TEXT NOT NULL,
+  files TEXT,                              -- JSON: [{name, path, rel, size, type}] uploaded with the message
   status TEXT NOT NULL DEFAULT 'pending',   -- pending | sent | failed
   run_id INTEGER, error TEXT,
   created_at REAL NOT NULL, sent_at REAL
@@ -144,6 +145,10 @@ class State:
         self._lock = threading.Lock()
         with self._lock:
             self._db.executescript(SCHEMA)
+            # Databases written before messages carried uploads: add the column in place.
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(messages)")}
+            if "files" not in cols:
+                self._db.execute("ALTER TABLE messages ADD COLUMN files TEXT")
 
     def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -277,9 +282,11 @@ class State:
                 (project, mission, gate, time.time(), note))
 
     # ---- messages to agents -------------------------------------------------
-    def add_message(self, project: str, mission: str, wp: str, text: str) -> int:
-        return self._x("INSERT INTO messages (project, mission, wp, text, created_at) VALUES (?,?,?,?,?)",
-                       (project, mission, wp, text, time.time()))
+    def add_message(self, project: str, mission: str, wp: str, text: str,
+                    files: list[dict] | None = None) -> int:
+        return self._x("INSERT INTO messages (project, mission, wp, text, files, created_at) "
+                       "VALUES (?,?,?,?,?,?)",
+                       (project, mission, wp, text, json.dumps(files) if files else None, time.time()))
 
     def messages(self, *, project: str | None = None, mission: str | None = None, wp: str | None = None,
                  status: str | None = None, limit: int = 50) -> list[dict]:
@@ -289,7 +296,12 @@ class State:
                 where.append(f"{col} = ?")
                 args.append(val)
         sql = "SELECT * FROM messages" + (" WHERE " + " AND ".join(where) if where else "")
-        return [dict(r) for r in self._q(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))]
+        out = []
+        for r in self._q(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)):
+            row = dict(r)
+            row["files"] = json.loads(row["files"]) if row.get("files") else []
+            out.append(row)
+        return out
 
     def update_message(self, msg_id: int, **f) -> None:
         sets = ", ".join(f"{k} = ?" for k in f)

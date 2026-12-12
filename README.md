@@ -65,7 +65,8 @@ stateDiagram-v2
 - **Autonomous WP loop.** Work packages are dispatched to headless agents: one implements, another reviews,
   rework comes back. The conductor watches the lanes, reads the outcome, and steps in only when something goes wrong.
 - **Human in the loop, your way.** Decision moments appear as question cards, gates have Approve buttons,
-  and any agent can ask you a question mid-run. You answer in the browser.
+  and any agent can ask you a question mid-run. You answer in the browser, and you can attach files
+  (screenshots, logs, sample data) to a message so the agent can read them.
 - **Sandboxed by default.** No bypass flags: implementers get `acceptEdits` plus an allowlist, reviewers can't
   write code at all, and spec-kitty commands are scoped per role.
 - **Safety rails.** Review-cycle budgets, stalled-agent nudges, usage-limit awareness for local model servers,
@@ -309,6 +310,9 @@ the WP detail page (or **Reply to agent →** on a flagged card) sends your text
   hand it on once you say you're done.
 - When the agent replies without handing the WP on, the conductor doesn't nudge it. The WP is flagged
   *waiting for you* until you answer.
+- **Attach files** in the composer (WP chat and every phase page): use the 📎 picker or drop them on the
+  box. The conductor stores them under `.conductor/uploads/`, names their absolute paths in the agent's
+  prompt, and shows them as chips you can open.
 - Your messages are also written to the WP's Activity Log.
 
 **Services.** A headless agent can't keep a process alive. So for a dev server, preview or benchmark, it

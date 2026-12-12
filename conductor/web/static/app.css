@@ -198,8 +198,15 @@ pre.err { color: var(--bad); }
 .chat { display: flex; flex-direction: column; max-height: 60vh; }
 .chat > [data-src] { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
 .chat > .composer, .chat > .small { flex: none; }
-.composer { display: flex; gap: 8px; align-items: flex-end; }
+.composer { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .composer textarea { flex: 1; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); resize: vertical; min-height: 44px; }
+.composer .attach { flex: none; position: relative; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); cursor: pointer; font-size: 16px; line-height: 1; }
+.composer .attach:hover { border-color: var(--live); }
+.composer .attach input[type=file] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.composer .attach-list { flex-basis: 100%; font-size: 12px; color: var(--muted); }
+.composer.drop { outline: 2px dashed var(--amber); outline-offset: 2px; border-radius: 6px; }
+.file-chip { display: inline-block; margin-left: 6px; font-size: 11px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; text-decoration: none; color: var(--ink); background: var(--panel); }
+.file-chip:hover { border-color: var(--live); }
 .chat .small, .small { font-size: 12px; }
 .chat-note { font-size: 13px; padding: 6px 8px; margin-bottom: 6px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); }
 .chat-note.waiting { border-color: var(--live); }
