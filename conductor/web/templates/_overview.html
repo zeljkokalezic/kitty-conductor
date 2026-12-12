@@ -59,7 +59,8 @@
           <td><b>{{ name }}</b></td>
           <td class="mono">{{ a.binary }}</td>
           <td>{% if cfg.routing.implement == name %}<span class="badge">implement</span>{% endif %}
-              {% if cfg.routing.review == name %}<span class="badge">review</span>{% endif %}</td>
+              {% if cfg.routing.review == name %}<span class="badge">review</span>{% endif %}
+              {% if a.fallback %}<span class="badge {{ 'warn' if limited and name in limited }}">fallback → {{ a.fallback }}</span>{% endif %}</td>
           <td class="num">{{ usage[name] }}/{{ a.max_parallel }}</td>
           <td>{% set h = health.get(name) %}{% if h %}<span class="dot {{ 'ok' if h.ok else 'bad' }}"></span>{{ h.detail }}{% endif %}</td>
         </tr>

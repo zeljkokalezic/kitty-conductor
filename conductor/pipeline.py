@@ -151,7 +151,7 @@ def gate_label(gate: str) -> str:
 
 @dataclass
 class PhaseAction:
-    kind: str                      # wait | build | dispatch | gate | flag | hold | resume | complete
+    kind: str                      # wait | build | dispatch | gate | flag | hold | handoff | resume | complete
     phase: str | None = None
     reason: str = ""
     run_id: int | None = None
@@ -160,52 +160,68 @@ class PhaseAction:
 CHAT_WAITING = "the agent replied and is waiting for you (see its last message)"
 COMPLETE_MARKER = "PHASE COMPLETE"
 CONFIRMED = ("specify", "plan")    # phases whose artifact appears before the phase is really finished
-LIMIT_RESUME = ("Kitty Conductor: your session was cut off by the Claude usage limit, which has now reset. "
+LIMIT_RESUME = ("Kitty Conductor: your session was cut off by the usage limit, which has now reset. "
                 "Pick up exactly where you stopped; if you were replying to the human, finish that reply.")
+HANDOFF_PHASE_NOTE = (
+    "Kitty Conductor: {old_agent} was cut off by its usage limit while running {phase}. You are taking over "
+    "as fallback. Inspect the workspace and any partial artifacts already written in kitty-specs/{mission}/ "
+    "and finish the phase cleanly."
+)
 
 
-def limit_cut(phase: str, run, limited) -> PhaseAction | None:
-    """A run the usage limit cut off left nothing for the human to answer: hold it while its agent is out of
-    quota, then resume its own session. Runs that ended normally (an agent asking a question) are not this."""
+def limit_cut(phase: str, run, limited, fallbacks: dict[str, str] | None = None) -> PhaseAction | None:
+    """A run the usage limit cut off left nothing for the human to answer: hand off to a fallback agent if
+    configured and available, else hold while its agent is out of quota and resume its own session on reset."""
     if run is None or not run.hit_limit:
         return None
     if run.agent in limited:
+        fb = (fallbacks or {}).get(run.agent)
+        if fb:
+            return PhaseAction("handoff", phase, f"{run.agent} hit its usage limit; handing off "
+                                                 f"{LABELS.get(phase, phase)} to {fb}", run.id)
         return PhaseAction("hold", phase, f"{run.agent} hit its usage limit; {LABELS.get(phase, phase)} resumes "
                                           "automatically when it resets", run.id)
     return PhaseAction("resume", phase, "usage limit reset: resuming", run.id)
 
 
-def answer_cut(latest, limited, before: str | None = None) -> PhaseAction | None:
+def answer_cut(latest, limited, before: str | None = None,
+               fallbacks: dict[str, str] | None = None) -> PhaseAction | None:
     """A design-phase chat the usage limit cut off mid-answer — the human said "fix the findings, then
     build", the agent started and the limit stopped it: the mission must not move past an unfinished
-    answer, so it is held while its agent is out of quota and resumed as a chat once the limit resets.
-    Only chats on phases strictly before `before` (the current phase) count; the current phase's own
-    cut run is handled by limit_cut below. A chat that ended normally, a human stop (killed) or a
-    non-chat run does not hold anything."""
+    answer, so it is handed off to a fallback or held while its agent is out of quota and resumed once
+    the limit resets. Only chats on phases strictly before `before` (the current phase) count; the current
+    phase's own cut run is handled by limit_cut below. A chat that ended normally, a human stop (killed) or
+    a non-chat run does not hold anything."""
     i = PHASES.index(before) if before in PHASES else len(PHASES)
     for ph in DESIGN:
         if PHASES.index(ph) >= i:
             continue
         run = latest.get(ph)
         if run is not None and run.kind == "chat" and run.hit_limit:
-            cut = limit_cut(ph, run, limited)
+            cut = limit_cut(ph, run, limited, fallbacks=fallbacks)
             if cut:
                 # say the whole chain, not just the pause: the fix chat first, then analyze (the doc edits
                 # make it stale), and only then the build the mission was waiting on
                 label = LABELS.get(ph, ph)
                 tail = ("the build continues only after that, with Analyze re-running first if the plan "
                         "or tasks changed")
-                cut.reason = (f"the {label} fix chat hit {run.agent}'s usage limit mid-answer; it resumes "
-                              f"automatically when the limit resets — {tail}" if cut.kind == "hold" else
-                              f"usage limit reset: resuming the {label} fix chat; {tail}")
+                if cut.kind == "hold":
+                    cut.reason = (f"the {label} fix chat hit {run.agent}'s usage limit mid-answer; it resumes "
+                                  f"automatically when the limit resets — {tail}")
+                elif cut.kind == "handoff":
+                    fb = (fallbacks or {}).get(run.agent)
+                    cut.reason = (f"the {label} fix chat hit {run.agent}'s usage limit mid-answer; handing off "
+                                  f"to {fb} — {tail}")
+                else:
+                    cut.reason = f"usage limit reset: resuming the {label} fix chat; {tail}"
             return cut
     return None
 
 
 def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flags: dict,
-               limited=frozenset()) -> PhaseAction:
+               limited=frozenset(), fallbacks: dict[str, str] | None = None) -> PhaseAction:
     """What the mission needs next. `latest`/`nudges`/`flags` are keyed by phase name; `limited` holds the
-    agents out of Claude plan quota right now."""
+    agents out of plan quota right now, and `fallbacks` maps limited agents to ready fallback agents."""
     working = next((ph for ph, r in latest.items() if r is not None and r.active), None)
     if working:  # never gate, dispatch or finish while any agent is still working on this mission
         return PhaseAction("wait", working, "agent working")
@@ -219,7 +235,7 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         origin = st.open_decisions[0].get("origin") or phase
         return PhaseAction("flag", origin if origin in PHASE_ROLES else phase,
                            f"{len(st.open_decisions)} open decision(s) need your answer")
-    cut = answer_cut(latest, limited, phase)  # an unfinished fix chat on an earlier phase comes first
+    cut = answer_cut(latest, limited, phase, fallbacks=fallbacks)  # an unfinished fix chat on an earlier phase comes first
     if cut:
         return cut
     if phase == "build":
@@ -228,7 +244,7 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
     prev = PHASES[i - 1] if i else None
     if prev in st.unconfirmed and prev not in flags:
         # Its artifact is there but the limit cut the run off before it confirmed: finish it, unless approved.
-        cut = None if f"after:{prev}" in approvals else limit_cut(prev, latest.get(prev), limited)
+        cut = None if f"after:{prev}" in approvals else limit_cut(prev, latest.get(prev), limited, fallbacks=fallbacks)
         if cut:
             return cut
         if prev not in gates.pause_after:
@@ -247,7 +263,7 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         # answers on the phase page, or presses Retry. Never auto-nudge a question away.
         if run.status == "killed":
             return PhaseAction("flag", phase, f"run {run.id} was stopped")
-        cut = limit_cut(phase, run, limited)
+        cut = limit_cut(phase, run, limited, fallbacks=fallbacks)
         if cut:
             return cut
         if COMPLETE_MARKER in (run.summary or ""):

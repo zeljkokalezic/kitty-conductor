@@ -1,4 +1,4 @@
-# Kitty Conductor configuration. Routing and limits can also be edited from /settings.
+# Kitty Conductor configuration. Routing, limits and fallbacks can also be edited from /settings.
 projects:
   - path: /mnt/data/experiments/saltline
 
@@ -10,6 +10,11 @@ agents:
   claude:
     binary: claude
     max_parallel: 2
+    fallback: claude-strata   # take over while claude is at its plan limit
+  antigravity:                # Antigravity CLI agent (adapter inferred from the binary)
+    binary: agy
+    adapter: agy
+    max_parallel: 1
   claude-maya:              # Claude Code against the model loaded in Project Maya (fixed address/key)
     binary: claude-maya
     health: maya            # don't dispatch unless Maya's server has a model loaded
@@ -24,6 +29,7 @@ limits:
   max_nudges: 1               # session resumes before a WP is flagged for you
   run_timeout_min: 60
   tick_seconds: 5
+  usage_poll_seconds: 60
 
 permissions:                  # no bypass flags: acceptEdits + explicit allowlists
   permission_mode: acceptEdits

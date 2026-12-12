@@ -1,9 +1,8 @@
-"""Claude plan usage limits.
+"""Plan usage limits (Claude Code & Antigravity CLI).
 
 Two sources, newest wins:
-- `claude -p /usage`: Claude Code's own usage command, run headless. It makes no model call and costs
-  nothing; the conductor polls it every `limits.usage_poll_seconds` so the reading is always current.
-- `rate_limit_event` lines in each Claude run's stream-json output, which arrive during runs.
+- CLI usage polls (`claude -p /usage` or `agy usage --json`), run every `limits.usage_poll_seconds`.
+- Stream-json log events (`rate_limit_event` for Claude; quota-exhausted `result` errors for Antigravity).
 """
 
 from __future__ import annotations
@@ -17,7 +16,8 @@ from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from pathlib import Path
 
-LABELS = {"five_hour": "5h", "seven_day": "7d", "seven_day_opus": "7d opus", "seven_day_sonnet": "7d sonnet"}
+LABELS = {"five_hour": "5h", "seven_day": "7d", "seven_day_opus": "7d opus", "seven_day_sonnet": "7d sonnet",
+          "weekly": "7d", "gemini-weekly": "7d"}
 
 
 @dataclass
@@ -56,7 +56,7 @@ class Usage:
     resets_at: float | None = None
     at: float = 0.0               # when the reading was taken
     run_id: int | None = None     # the run whose output carried it, if any
-    source: str = ""              # "usage command" | "run #N"
+    source: str = ""              # "usage command" | "agy usage" | "agy api key" | "run #N"
     error: str | None = None      # last poll failure, shown on the pill
 
     @property
@@ -67,7 +67,17 @@ class Usage:
         return not self.resets_at or self.resets_at > time.time()
 
 
+_AGY_QUOTA_ERR = re.compile(r"RESOURCE_EXHAUSTED|\b429\b|too many requests|quota.*(?:exceeded|exhausted|limit)|"
+                            r"(?:rate|usage)\s+limit", re.I)
+
+
 def parse_event(ev: dict) -> Usage | None:
+    if ev.get("event") == "result":
+        r = ev.get("result") or {}
+        err = r.get("error") or ""
+        if r.get("status") != "SUCCESS" and err and _AGY_QUOTA_ERR.search(err):
+            return Usage([], "rejected", None)
+        return None
     info = ev.get("rate_limit_info") if ev.get("type") == "rate_limit_event" else None
     if not isinstance(info, dict):
         return None
@@ -81,7 +91,7 @@ def parse_event(ev: dict) -> Usage | None:
 
 
 def from_log(path: Path, tail_bytes: int = 2_000_000) -> Usage | None:
-    """The newest rate_limit_event in one stream-json log."""
+    """The newest rate/quota limit event in one stream-json log."""
     try:
         with path.open("rb") as fh:
             fh.seek(0, 2)
@@ -91,7 +101,7 @@ def from_log(path: Path, tail_bytes: int = 2_000_000) -> Usage | None:
     except OSError:
         return None
     for line in reversed(text.splitlines()):
-        if '"rate_limit_event"' not in line:
+        if '"rate_limit_event"' not in line and '"event":"result"' not in line and '"event": "result"' not in line:
             continue
         try:
             u = parse_event(json.loads(line))
@@ -177,8 +187,79 @@ def parse_usage_text(text: str, now: float | None = None) -> Usage | None:
                  at=now or time.time(), source="usage command")
 
 
-def poll(binary: str, cwd: Path, timeout: int = 60) -> Usage:
-    """Run Claude Code's own /usage command headless (no model call, no cost, no saved session)."""
+def _parse_iso(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_agy_usage(payload: dict, now: float | None = None, model: str | None = None) -> Usage | None:
+    """Parse `agy usage --json` output into a Usage snapshot."""
+    if not isinstance(payload, dict):
+        return None
+    data = (payload.get("command") or {}).get("data") or {}
+    groups = data.get("groups") or []
+    if not groups:
+        return None
+    selected = groups
+    if model and len(groups) > 1:
+        needle = model.replace("-", " ").lower()
+        # Try matching group description/name against model slug words (e.g. "gemini 4 hydrogen")
+        tokens = [t for t in needle.split() if t not in ("low", "medium", "high", "xhigh", "max")]
+        matched = [g for g in groups if any(
+            " ".join(tokens[:k]) in f"{g.get('name', '')} {g.get('description', '')}".lower()
+            for k in (len(tokens), max(1, len(tokens) - 1)) if tokens
+        )]
+        if matched:
+            selected = matched
+
+    wins: list[Window] = []
+    multi = len(selected) > 1
+    for g in selected:
+        gname = str(g.get("name") or "").split()[0]
+        for b in g.get("buckets") or []:
+            rem = b.get("remaining_fraction")
+            if rem is None:
+                continue
+            rem_f = float(rem)
+            util = max(0.0, min(1.0, 1.0 - rem_f))
+            w_raw = str(b.get("window") or b.get("id") or "weekly").lower()
+            short = "5h" if ("5h" in w_raw or "five" in w_raw or "session" in w_raw) else "7d"
+            label = f"{gname} {short}".strip() if multi else short
+            status = "rejected" if rem_f <= 0 else ("allowed_warning" if util >= 0.8 else "allowed")
+            wins.append(Window(label, util, _parse_iso(b.get("reset_time")), status))
+    if not wins:
+        return None
+    blocked = [w for w in wins if w.status == "rejected"]
+    return Usage(wins, "rejected" if blocked else "allowed",
+                 max((w.resets_at or 0) for w in blocked) or None if blocked else None,
+                 at=now or time.time(), source="agy usage")
+
+
+def poll_agy(binary: str, cwd: Path, timeout: int = 60, model: str | None = None) -> Usage:
+    """Run Antigravity CLI's `agy usage --json` command headless."""
+    try:
+        proc = subprocess.run([binary, "usage", "--json"], cwd=cwd, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+        payload = json.loads(proc.stdout or "{}")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        return Usage(error=f"usage check failed: {e}"[:200], at=time.time())
+    u = parse_agy_usage(payload, model=model)
+    if u:
+        return u
+    err = str(payload.get("error") or payload.get("response") or "").strip()
+    if "api key" in err.lower():
+        return Usage(at=time.time(), source="agy api key")
+    return Usage(error=f"usage check: unrecognised output: {(err or proc.stdout)[:120]!r}", at=time.time())
+
+
+def poll(binary: str, cwd: Path, timeout: int = 60, kind: str = "claude", model: str | None = None) -> Usage:
+    """Poll plan usage for a Claude or Antigravity binary."""
+    if kind == "agy":
+        return poll_agy(binary, cwd, timeout=timeout, model=model)
     try:
         proc = subprocess.run([binary, "-p", "--output-format", "json", "--no-session-persistence"],
                               input="/usage", cwd=cwd, capture_output=True, text=True, timeout=timeout)

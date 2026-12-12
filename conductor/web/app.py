@@ -18,7 +18,7 @@ from markupsafe import Markup
 from markdown_it import MarkdownIt
 
 from .. import config as config_mod
-from ..agents import render_event
+from ..agents import StreamRenderer
 from ..health import LOCAL_MODELS
 from ..kitty import Kitty, KittyError
 from ..runner import Runner
@@ -173,8 +173,9 @@ def create_app(cfg_path: Path) -> FastAPI:
     tpl.env.filters["md"] = lambda text: Markup(_MD.render(text or ""))
 
     def ctx(request: Request, **kw) -> dict:
-        return {"request": request, "cfg": sched.cfg, "health": sched.health, "spec_kitty_health": sched.spec_kitty_health, "usage": sched.usage,
-                "usage_next_at": sched.usage_next_at, **kw}
+        return {"request": request, "cfg": sched.cfg, "health": sched.health,
+                "spec_kitty_health": sched.spec_kitty_health, "usage": sched.usage,
+                "usage_next_at": sched.usage_next_at, "limited": sched.limited, **kw}
 
     def ok(**kw) -> JSONResponse:
         return JSONResponse({"ok": True, **kw})
@@ -424,13 +425,18 @@ def create_app(cfg_path: Path) -> FastAPI:
                             tick_seconds: int = Form(...), max_nudges: int = Form(...)):
         error = None
         try:
-            # The form edits only these fields: keep the rest (design/closeout routing, usage poll interval).
+            form = await request.form()
+            fallbacks = {name: (str(form.get(f"fallback_{name}") or "").strip() or None)
+                         for name in sched.cfg.agents if f"fallback_{name}" in form}
+            # Keep design/closeout routing and usage poll interval; update routing, limits and fallbacks.
             new = config_mod.save_routing_and_limits(
                 cfg_path, sched.cfg.routing.model_copy(update={"implement": implement, "review": review}),
                 sched.cfg.limits.model_copy(update={
                     "max_review_cycles": max_review_cycles, "run_timeout_min": run_timeout_min,
-                    "tick_seconds": max(2, tick_seconds), "max_nudges": max_nudges}))
-            sched.cfg.routing, sched.cfg.limits = new.routing, new.limits
+                    "tick_seconds": max(2, tick_seconds), "max_nudges": max_nudges}),
+                fallbacks=fallbacks or None)
+            sched.cfg.routing, sched.cfg.limits, sched.cfg.agents = new.routing, new.limits, new.agents
+            await sched.bump()
             state.log(f"settings saved: implement={implement}, review={review}")
         except Exception as e:
             error = str(e)
@@ -500,6 +506,7 @@ def create_app(cfg_path: Path) -> FastAPI:
 
         async def gen():
             pos, buf = 0, ""
+            renderer = StreamRenderer()
             if run.kind == "chat" and run.info.get("message"):
                 yield f"data: {json.dumps({'kind': 'human', 'text': run.info['message']})}\n\n"
             while not await request.is_disconnected():
@@ -511,11 +518,12 @@ def create_app(cfg_path: Path) -> FastAPI:
                     buf += chunk
                     *lines, buf = buf.split("\n")
                     for line in lines:
-                        item = with_html(render_event(line))
-                        if item:
-                            yield f"data: {json.dumps(item)}\n\n"
+                        for item in renderer.feed(line):
+                            yield f"data: {json.dumps(with_html(item))}\n\n"
                 r = state.run(run_id)
                 if r and not r.active and not chunk_pending(path, pos):
+                    for item in renderer.flush():
+                        yield f"data: {json.dumps(with_html(item))}\n\n"
                     yield f"event: end\ndata: {json.dumps({'status': r.status, 'error': r.error})}\n\n"
                     return
                 await asyncio.sleep(0.7)

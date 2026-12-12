@@ -23,7 +23,15 @@ from pathlib import Path
 
 from . import health, usage
 from . import pipeline as pl
-from .agents import CHAT_PROMPT, FINISH, NUDGE_PROMPT, SERVICE_BIN, ClaudeAdapter, Sandbox
+from .agents import (
+    CHAT_PROMPT,
+    FINISH,
+    NUDGE_PROMPT,
+    SERVICE_BIN,
+    Sandbox,
+    adapter_for,
+    parse_session_id,
+)
 from .config import Config
 from .kitty import Kitty, KittyError
 from .runner import Runner
@@ -118,7 +126,7 @@ class Snapshot:
 
 @dataclass
 class Action:
-    # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold | resume
+    # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold | handoff | resume
     kind: str
     wp: str | None = None
     agent: str | None = None
@@ -140,20 +148,29 @@ def _ended_run_action(w: WPInfo, run: Run, nudges: int, max_nudges: int) -> Acti
 
 def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int], flags: dict[str, dict],
            cfg: Config, capacity: dict[str, int], healthy: dict[str, bool], busy_lanes: set[str],
-           limited: set[str] = frozenset()) -> list[Action]:
+           limited: set[str] = frozenset(), fallbacks: dict[str, str] | None = None,
+           implementers: dict[str, str] | None = None) -> list[Action]:
     """Pure decision table for one mission. No I/O, so it is unit-tested directly.
 
-    `limited` holds the agents that are out of Claude plan quota right now. A run that ended without a
-    verdict or hand-off is *held* for such an agent (Action "hold") instead of being nudged, submitted or
-    flagged: the tick loop resumes it on its own once the limit clears. A chat run is held only when the
-    limit itself cut it off (Run.hit_limit), and is then resumed as a chat ("resume"); a chat that ended
-    normally is a reply for the human. A killed run is never held — a human stopped it, so it still surfaces."""
+    `limited` holds the agents that are out of plan quota right now. When a limited agent has an available
+    fallback (`cfg.resolve_fallback` or `fallbacks`), new work routes to the fallback and limit-ended runs
+    are handed off (`Action "handoff"`). Otherwise a run that ended without a verdict or hand-off is *held*
+    (`Action "hold"`) until quota returns. A killed run is never held or handed off — a human stopped it."""
     if snap.complete:
         return [Action("complete", reason="all work packages approved")]
     actions: list[Action] = []
     cap = dict(capacity)
     busy = set(busy_lanes)
     limit = cfg.limits.max_review_cycles
+
+    def pick(agent: str, avoid: tuple[str, ...] = ()) -> tuple[str, bool]:
+        if agent in limited:
+            fb = (fallbacks.get(agent) if fallbacks is not None
+                  else cfg.resolve_fallback(agent, limited, healthy, set(avoid)))
+            if fb and fb not in avoid and healthy.get(fb, False):
+                return fb, True
+        return agent, False
+
     for w in sorted(snap.wps, key=lambda w: w.wp_id):
         run = latest.get(w.wp_id)
         if (run and run.active) or w.wp_id in flags:
@@ -163,8 +180,20 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         n = nudges.get(w.wp_id, 0)
         over = w.cycles - w.forgiven >= limit
         cut_chat = run is not None and run.kind == "chat" and run.hit_limit
+        impl_agent = (implementers or {}).get(w.wp_id)
         if cut_chat and w.lane in ("claimed", "in_progress", "in_review", "blocked"):
             if run.agent in limited:
+                avoid = (impl_agent,) if w.lane == "in_review" and impl_agent else ()
+                fb, is_fb = pick(run.agent, avoid=avoid)
+                if is_fb:
+                    if cap.get(fb, 0) > 0:
+                        cap[fb] -= 1
+                        if w.lane_id:
+                            busy.add(w.lane_id)
+                        actions.append(Action("handoff", w.wp_id, fb,
+                                              reason=f"{run.agent} hit its usage limit; handing off to {fb}",
+                                              run_id=run.id))
+                    continue
                 actions.append(Action("hold", w.wp_id, run.agent))
                 continue
 
@@ -175,14 +204,20 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             if not w.ready:
                 continue
             if cut_chat:
-                # a chat the limit cut off mid-answer: retry it before implementing past the unfinished answer
+                # a chat the limit cut off mid-answer: retry or hand off before implementing past it
                 if run.agent in limited:
-                    actions.append(Action("hold", w.wp_id, run.agent))
-                    continue
-                kind, agent = "resume", run.agent
+                    fb, is_fb = pick(run.agent)
+                    if is_fb:
+                        kind, agent = "handoff", fb
+                    else:
+                        actions.append(Action("hold", w.wp_id, run.agent))
+                        continue
+                else:
+                    kind, agent = "resume", run.agent
             else:
                 # A rejected WP comes back as planned; spec-kitty then gives the implementer its fix-mode prompt.
-                kind, agent = ("rework" if w.cycles else "implement"), cfg.routing.implement
+                kind = "rework" if w.cycles else "implement"
+                agent, _ = pick(cfg.routing.implement)
         elif w.lane in ("claimed", "in_progress"):
             if run is None:
                 continue  # claimed outside the conductor: leave it alone (dashboard offers Adopt)
@@ -190,7 +225,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 if over:
                     actions.append(Action("block", w.wp_id, reason=f"{w.cycles} review rejections (limit {limit})"))
                     continue
-                kind, agent = "rework", cfg.routing.implement
+                kind = "rework"
+                agent, _ = pick(cfg.routing.implement)
             elif cut_chat:
                 kind, agent = "resume", run.agent
             elif run.kind == "chat":
@@ -198,18 +234,25 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 continue
             else:
                 if run.status != "killed" and run.agent in limited:
-                    actions.append(Action("hold", w.wp_id, run.agent))
-                    continue
-                act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
-                if act.kind != "nudge":
-                    actions.append(act)
-                    continue
-                kind, agent = "nudge", run.agent
+                    fb, is_fb = pick(run.agent)
+                    if is_fb:
+                        kind, agent = "handoff", fb
+                    else:
+                        actions.append(Action("hold", w.wp_id, run.agent))
+                        continue
+                else:
+                    act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
+                    if act.kind != "nudge":
+                        actions.append(act)
+                        continue
+                    kind, agent = "nudge", run.agent
         elif w.lane == "for_review":
             if run and run.role == "review":
                 actions.append(Action("flag", w.wp_id, reason="review run ended but the WP is still for_review"))
                 continue
-            kind, agent = "review", cfg.routing.review
+            avoid = (run.agent,) if run and run.role == "implement" else (impl_agent,) if impl_agent else ()
+            kind = "review"
+            agent, _ = pick(cfg.routing.review, avoid=avoid)
         elif w.lane == "in_review":
             if run is None or run.role != "review":
                 continue  # someone else is reviewing
@@ -219,8 +262,13 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
                 continue
             elif run.status != "killed" and run.agent in limited:
-                actions.append(Action("hold", w.wp_id, run.agent))
-                continue
+                avoid = (impl_agent,) if impl_agent else ()
+                fb, is_fb = pick(run.agent, avoid=avoid)
+                if is_fb:
+                    kind, agent = "handoff", fb
+                else:
+                    actions.append(Action("hold", w.wp_id, run.agent))
+                    continue
             else:
                 act = _ended_run_action(w, run, n, cfg.limits.max_nudges)
                 if act.kind != "nudge":
@@ -245,9 +293,13 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         cap[agent] -= 1
         if w.lane_id:
             busy.add(w.lane_id)
-        actions.append(Action(kind, w.wp_id, agent, reason=run and kind == "nudge" and
-                              f"your session ended ({run.status}) but {w.wp_id} is still {w.lane}." or "",
-                              run_id=run.id if run and kind in ("nudge", "resume") else None))
+        reason = ""
+        if run and kind == "nudge":
+            reason = f"your session ended ({run.status}) but {w.wp_id} is still {w.lane}."
+        elif run and kind == "handoff":
+            reason = f"{run.agent} hit its usage limit; handing off to {agent}"
+        actions.append(Action(kind, w.wp_id, agent, reason=reason,
+                              run_id=run.id if run and kind in ("nudge", "resume", "handoff") else None))
     return actions
 
 
@@ -289,8 +341,23 @@ class Scheduler:
     def project_path(self, project: str) -> Path:
         return self.cfg.project(project).path
 
-    def adapter(self, agent: str) -> ClaudeAdapter:
-        return ClaudeAdapter(self.cfg.agents[agent], self.cfg.permissions)
+    def adapter(self, agent: str):
+        return adapter_for(self.cfg.agents[agent], self.cfg.permissions)
+
+    def _fallbacks(self) -> dict[str, str]:
+        healthy = {a: h.ok for a, h in self.health.items()}
+        out: dict[str, str] = {}
+        for name in self.limited:
+            fb = self.cfg.resolve_fallback(name, self.limited, healthy)
+            if fb:
+                out[name] = fb
+        return out
+
+    def _pick_agent(self, primary: str, avoid: set[str] = frozenset()) -> str:
+        if primary not in self.limited:
+            return primary
+        healthy = {a: h.ok for a, h in self.health.items()}
+        return self.cfg.resolve_fallback(primary, self.limited, healthy, avoid=avoid) or primary
 
     def sandbox(self, project: str, mission: str, run_id: int, role: str = "implement",
                 key: str | None = None) -> Sandbox:
@@ -390,8 +457,16 @@ class Scheduler:
                 continue  # local model: no plan limits
             logs = [(r.id, Path(r.log_path)) for r in recent if r.agent == name and r.log_path][:8]
             from_runs = await asyncio.to_thread(usage.latest, logs)
-            polled = self._polled.get(acfg.binary)
-            u = max((x for x in (from_runs, polled) if x and x.windows), key=lambda x: x.at, default=polled)
+            polled = self._polled.get((acfg.kind, acfg.binary, acfg.model or "")) or self._polled.get(acfg.binary)
+            if polled and polled.source == "agy api key" and not polled.error:
+                usage_now[name] = polled
+                continue
+            if from_runs and from_runs.status == "rejected" and (not polled or from_runs.at >= polled.at):
+                u = usage.Usage(polled.windows if polled else from_runs.windows, "rejected",
+                                from_runs.resets_at or (polled.resets_at if polled else None),
+                                from_runs.at, from_runs.run_id, from_runs.source)
+            else:
+                u = max((x for x in (from_runs, polled) if x and x.windows), key=lambda x: x.at, default=polled)
             if not u or not u.windows:
                 if hl[name].ok:
                     err = (u.error if u else None) or "waiting for the first usage reading"
@@ -417,15 +492,18 @@ class Scheduler:
 
     # ---- loop ----------------------------------------------------------------
     async def refresh_usage(self) -> None:
-        """Poll `claude -p /usage` once per distinct Claude binary (local-model wrappers skip it)."""
+        """Poll usage once per distinct hosted CLI (local-model wrappers skip it)."""
         async with self._usage_lock:
-            binaries = {a.binary for a in self.cfg.agents.values() if a.health not in health.LOCAL_MODELS}
-            for b in binaries:
-                prev = self._polled.get(b)
-                u = await asyncio.to_thread(usage.poll, b, self.cfg.data_dir)
-                if not u.windows and prev and prev.windows:  # keep the last good reading, show the error
+            targets = {(a.kind, a.binary, a.model or "")
+                       for a in self.cfg.agents.values() if a.health not in health.LOCAL_MODELS}
+            for kind, binary, model in targets:
+                key = (kind, binary, model)
+                prev = self._polled.get(key)
+                u = await asyncio.to_thread(usage.poll, binary, self.cfg.data_dir, kind=kind, model=model or None)
+                if not u.windows and u.source != "agy api key" and prev and prev.windows:
+                    # keep the last good reading, show the error
                     u = usage.Usage(prev.windows, prev.status, prev.resets_at, prev.at, None, prev.source, u.error)
-                self._polled[b] = u
+                self._polled[key] = u
             await self.refresh_health()
             await self.bump()
 
@@ -553,6 +631,8 @@ class Scheduler:
             run = self.state.run(act.run_id)
             if run:
                 self._log_hold(project, mission, act.phase, run.agent)
+        elif act.kind == "handoff":
+            await self.handoff_phase(project, mission, act.phase, act.run_id)
         elif act.kind == "resume":
             await self.resume_after_limit(project, mission, act.phase, act.run_id)
         elif act.kind == "gate":
@@ -611,7 +691,7 @@ class Scheduler:
         pflags = {k: v for k, v in flags.items() if k in pl.PHASE_ROLES}
         pflags.update({ph: {} for p, m, ph in self.dispatching if (p, m) == (project, mission) and ph in pl.PHASE_ROLES})
         approvals = self.state.approvals(project, mission)
-        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags, self.limited)
+        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags, self.limited, fallbacks=self._fallbacks())
         cur = pl.current_phase(st)
         phases = []
         for ph in pl.PHASES:
@@ -667,7 +747,12 @@ class Scheduler:
         healthy = {a: h.ok for a, h in self.health.items()}
         flags = self.state.flags(project, mission)
         flags = {**flags, **{wp: {} for p, m, wp in self.dispatching if (p, m) == (project, mission)}}
-        for act in decide(snap, latest, nudges, flags, self.cfg, capacity, healthy, busy, limited=self.limited):
+        implementers = {w.wp_id: impl.agent for w in snap.wps
+                        if (impl := next((r for r in self.state.runs(project=project, mission=mission,
+                                                                     wp=w.wp_id, limit=20)
+                                          if r.role == "implement"), None)) is not None}
+        for act in decide(snap, latest, nudges, flags, self.cfg, capacity, healthy, busy,
+                          limited=self.limited, fallbacks=self._fallbacks(), implementers=implementers):
             if act.kind == "hold":  # the agent is out of quota: resume it (and say why) once the limit clears
                 self._log_hold(project, mission, act.wp, act.agent)
             elif act.kind != "complete":  # the pipeline moves on to accept instead of stopping
@@ -694,7 +779,8 @@ class Scheduler:
         active = self.state.runs(active=True)
         if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
             return None  # phases share the main checkout (and its git commits): one at a time per project
-        agent = self.cfg.routing.for_phase(phase)
+        primary = self.cfg.routing.for_phase(phase)
+        agent = self._pick_agent(primary)
         h = self.health.get(agent)
         if (h and not h.ok) or sum(1 for r in active if r.agent == agent) >= self.cfg.agents[agent].max_parallel:
             return None
@@ -715,6 +801,9 @@ class Scheduler:
                 return None  # another phase started while we were checking
             prompt = pl.phase_prompt(phase, mission, brief, python)
             self.state.clear_flag(project, mission, phase)
+            if agent != primary:
+                self.state.log(f"fallback: {primary} at usage limit → dispatching {pl.LABELS[phase]} to {agent}",
+                               level="info", project=project, mission=mission, wp=phase)
             return self._start_run(project, mission, phase, phase, "primary", agent, self.project_path(project),
                                    prompt, {"phase": phase})
         finally:
@@ -741,6 +830,43 @@ class Scheduler:
         try:
             return await self.nudge(project, mission, phase, run.id, "usage limit reset: resuming",
                                     kind="chat" if run.kind == "chat" else "nudge", prompt=pl.LIMIT_RESUME)
+        finally:
+            self.dispatching.discard(key)
+
+    async def handoff_phase(self, project: str, mission: str, phase: str, run_id: int,
+                            brief: str = "") -> int | None:
+        """Hand off a limit-interrupted phase run to the primary agent's configured fallback."""
+        key = (project, mission, phase)
+        run = self.state.run(run_id)
+        if key in self.dispatching or run is None:
+            return None
+        target = self._pick_agent(run.agent)
+        if target == run.agent or target not in self.cfg.agents:
+            return None
+        active = self.state.runs(active=True)
+        if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
+            return None
+        h = self.health.get(target)
+        if (h and not h.ok) or sum(1 for r in active if r.agent == target) >= self.cfg.agents[target].max_parallel:
+            return None
+        self.dispatching.add(key)
+        try:
+            python = phase != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
+                                                                          self.project_path(project))
+            if any(r.project == project and r.role in pl.PHASE_ROLES for r in self.state.runs(active=True)):
+                return None
+            prompt = pl.phase_prompt(phase, mission, brief, python)
+            note = pl.HANDOFF_PHASE_NOTE.format(old_agent=run.agent, phase=pl.LABELS.get(phase, phase),
+                                                mission=mission)
+            if run.kind == "chat" and run.info.get("message"):
+                note += f"\n\nLatest message from the human that was interrupted (do what they asked):\n{run.info['message']}"
+            full_prompt = f"{prompt}\n\n---\n{note}"
+            self.state.clear_flag(project, mission, phase)
+            new_id = self._start_run(project, mission, phase, phase, "handoff", target, self.project_path(project),
+                                     full_prompt, {"phase": phase, "handoff_from": run.id})
+            self.state.log(f"fallback: {run.agent} at usage limit → handed off {pl.LABELS[phase]} to {target} "
+                           f"(run #{new_id})", level="info", project=project, mission=mission, wp=phase)
+            return new_id
         finally:
             self.dispatching.discard(key)
 
@@ -789,9 +915,13 @@ class Scheduler:
             return
         if run is None:
             await self.dispatch_phase(project, key, "specify", brief=d["brief"])
-        elif run.hit_limit:  # the usage limit cut the specify run off: wait for quota, then resume it
+        elif run.hit_limit:  # the usage limit cut the specify run off: hand off if fallback ready, else hold
             if run.agent in self.limited:
-                self._log_hold(project, key, "specify", run.agent)
+                fb = self._pick_agent(run.agent)
+                if fb != run.agent:
+                    await self.handoff_phase(project, key, "specify", run.id, brief=d["brief"])
+                else:
+                    self._log_hold(project, key, "specify", run.agent)
             else:
                 await self.resume_after_limit(project, key, "specify", run.id)
         elif "specify" not in self.state.flags(project, key):
@@ -817,10 +947,44 @@ class Scheduler:
             await self.submit(project, mission, act.wp, act.run_id)
         elif act.kind == "nudge":
             await self.nudge(project, mission, act.wp, act.run_id, act.reason)
+        elif act.kind == "handoff":
+            await self.handoff_wp(project, mission, act.wp, act.agent, act.run_id)
         elif act.kind == "resume":  # a chat the usage limit cut off: resume it as a chat, now that quota is back
             await self.nudge(project, mission, act.wp, act.run_id, "usage limit reset: resuming", kind="chat",
                              prompt=pl.LIMIT_RESUME)
         self.invalidate(project, mission)
+
+    async def handoff_wp(self, project: str, mission: str, wp: str, target_agent: str,
+                         parent_run_id: int | None) -> int | None:
+        """Hand off a limit-interrupted WP run (or cut chat) to a fallback agent."""
+        parent = self.state.run(parent_run_id) if parent_run_id else self.state.latest_run(project, mission, wp)
+        if not parent:
+            return await self.implement(project, mission, wp, target_agent)
+        if parent.role == "review":
+            note = (f"Previous reviewer {parent.agent} was cut off by its usage limit mid-review. Inspect the "
+                    "workspace and any prior review cycles and complete the review.")
+        else:
+            note = (f"Previous implementer {parent.agent} was cut off by its usage limit mid-run. Inspect "
+                    "`git status` and `git log` in the workspace and continue from where it left off.")
+        if parent.kind == "chat" and parent.info.get("message"):
+            note += (f"\n\nLatest message from the human that was interrupted (do what they asked):\n"
+                     f"{parent.info['message']}")
+        snap = self.snapshots.get((project, mission))
+        lane = next((w.lane for w in snap.wps if w.wp_id == wp), None) if snap else None
+        if lane == "blocked" and parent.role == "implement":
+            try:
+                await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, target_agent,
+                                  self.policy(target_agent), "Kitty Conductor: fallback takeover from blocked")
+            except KittyError as e:
+                self.flag(project, mission, wp, f"could not reopen blocked {wp} for fallback ({e.code}): "
+                                                 f"{e.message[:200]}")
+                return None
+            self.invalidate(project, mission)
+        rid = await self._dispatch(project, mission, wp, parent.role, target_agent, "handoff", note)
+        if rid is not None:
+            self.state.log(f"fallback: {parent.agent} at usage limit → handed off {wp} ({parent.role}) "
+                           f"to {target_agent} (run #{rid})", level="info", project=project, mission=mission, wp=wp)
+        return rid
 
     # ---- messages from the dashboard ----------------------------------------
     async def deliver_messages(self) -> None:
@@ -850,23 +1014,47 @@ class Scheduler:
                 self.state.update_message(m["id"], status="failed", error=err)
             self.state.log(f"message not delivered: {err}", level="warn", project=project, mission=mission, wp=wp)
 
-        parent = next((r for r in self.state.runs(project=project, mission=mission, wp=wp, limit=50)
-                       if r.session_id and r.workspace), None)
+        runs_list = self.state.runs(project=project, mission=mission, wp=wp, limit=50)
+        parent = next((r for r in runs_list if r.workspace), None)
         if not parent:
             return fail("no agent session for this WP yet: dispatch an agent first")
-        h = self.health.get(parent.agent)
-        if h and not h.ok:
-            return  # stays pending until the agent is ready again
+        target = parent
+        if parent.agent in self.limited:
+            fb = self._pick_agent(parent.agent)
+            if fb == parent.agent:
+                return  # stays pending until the agent is ready again
+            existing = next((r for r in runs_list if r.agent == fb and r.role == parent.role and r.workspace
+                             and (r.session_id or (r.log_path and parse_session_id(Path(r.log_path))))), None)
+            if existing:
+                target = existing
+            else:
+                target = None
+                fb_agent = fb
+        else:
+            fb_agent = None
+            h = self.health.get(parent.agent)
+            if h and not h.ok:
+                return  # stays pending until the agent is ready again
+
+        sid = None
+        if target is not None:
+            sid = target.session_id or (parse_session_id(Path(target.log_path)) if target.log_path else None)
+            if not sid:
+                return fail(f"{target.agent} exited before creating a conversation: Retry or Restart fresh")
+
+        ws = target.workspace if target else parent.workspace
+        role = target.role if target else parent.role
+        agent_name = target.agent if target else fb_agent
         lane = None
-        if parent.role in ("implement", "review"):
+        if role in ("implement", "review"):
             self.invalidate(project, mission)
             snap = await self.snapshot(project, mission)
             lane = next((w.lane for w in snap.wps if w.wp_id == wp), None)
-        if lane == "blocked" and parent.role == "implement":
+        if lane == "blocked" and role == "implement":
             # spec-kitty allows blocked -> in_progress only; the agent hands on from there when you're done.
             try:
-                await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, parent.agent,
-                                  self.policy(parent.agent), "Kitty Conductor: owner is working with the agent")
+                await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, agent_name,
+                                  self.policy(agent_name), "Kitty Conductor: owner is working with the agent")
             except KittyError as e:
                 return fail(f"could not reopen the blocked WP ({e.code}): {e.message[:200]}")
             self.invalidate(project, mission)
@@ -878,20 +1066,44 @@ class Scheduler:
         if files:
             text += ("\n\n" if text else "") + "Attached files (uploaded by the human; read them at these paths):\n"
             text += "\n".join(f"- {f['path']}" for f in files)
-        run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind="chat",
-                                    parent_id=parent.id, agent=parent.agent, session_id=parent.session_id,
-                                    workspace=parent.workspace, prompt_file=parent.prompt_file,
-                                    meta={**parent.info, "message": text})
-        ok = self._launch(run_id, self.adapter(parent.agent).resume(
-            parent.role, CHAT_PROMPT.format(message=text, service=SERVICE_BIN), Path(parent.workspace),
-            parent.session_id, self.sandbox(project, mission, run_id, parent.role, wp)))
+        if target is not None:
+            run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=role, kind="chat",
+                                        parent_id=target.id, agent=agent_name, session_id=sid,
+                                        workspace=ws, prompt_file=target.prompt_file,
+                                        meta={**target.info, "message": text})
+            ok = self._launch(run_id, self.adapter(agent_name).resume(
+                role, CHAT_PROMPT.format(message=text, service=SERVICE_BIN), Path(ws),
+                sid, self.sandbox(project, mission, run_id, role, wp)))
+        else:
+            # Handing off a chat to a fallback agent that has no prior session on this WP/phase yet.
+            prompt_text = CHAT_PROMPT.format(message=text, service=SERVICE_BIN)
+            if role in pl.PHASE_ROLES:
+                python = role != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
+                                                                             self.project_path(project))
+                prompt_text = (pl.phase_prompt(role, mission, "", python) + "\n\n---\n"
+                               + pl.HANDOFF_PHASE_NOTE.format(old_agent=parent.agent,
+                                                              phase=pl.LABELS.get(role, role), mission=mission)
+                               + "\n\n" + prompt_text)
+            else:
+                prompt_text = (f"Previous {role} agent {parent.agent} is at its usage limit. You are taking over "
+                               f"for {wp} in workspace {ws}. Inspect git status/log and kitty-specs if needed.\n\n"
+                               + prompt_text)
+            acfg = self.cfg.agents[agent_name]
+            new_sid = str(uuid.uuid4()) if acfg.kind == "claude" else None
+            run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=role, kind="chat",
+                                        parent_id=parent.id, agent=agent_name, session_id=new_sid,
+                                        workspace=ws, prompt_file=parent.prompt_file,
+                                        meta={**parent.info, "message": text, "handoff_from": parent.id})
+            ok = self._launch(run_id, self.adapter(agent_name).start(
+                role, prompt_text, Path(ws), new_sid, self.sandbox(project, mission, run_id, role, wp)))
         for m in msgs:
             self.state.update_message(m["id"], status="sent" if ok else "failed", run_id=run_id, sent_at=time.time())
-        self.state.log(f"you → {parent.agent} (run {run_id}): {_one_line(human, 160)}"
+        via = f" (fallback for {parent.agent})" if agent_name != parent.agent else ""
+        self.state.log(f"you → {agent_name}{via} (run {run_id}): {_one_line(human, 160)}"
                        f"{f' [+{len(files)} file(s)]' if files else ''}",
                        project=project, mission=mission, wp=wp)
-        if parent.role in ("implement", "review"):  # the Activity Log belongs to WPs
-            await self.history(project, mission, wp, "owner", f"Owner to {parent.agent} via the Kitty Conductor "
+        if role in ("implement", "review"):  # the Activity Log belongs to WPs
+            await self.history(project, mission, wp, "owner", f"Owner to {agent_name} via the Kitty Conductor "
                                                               f"dashboard (run {run_id}): {_one_line(human, 600)}"
                                                               f"{f' [{len(files)} file(s) attached]' if files else ''}")
         await self.bump()
@@ -978,7 +1190,7 @@ class Scheduler:
 
     def _start_run(self, project: str, mission: str, wp: str, role: str, kind: str, agent: str,
                    workspace: Path, prompt: str, meta: dict, parent_id: int | None = None) -> int:
-        sid = str(uuid.uuid4())
+        sid = str(uuid.uuid4()) if self.cfg.agents[agent].kind == "claude" else None
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=role, kind=kind,
                                     parent_id=parent_id, agent=agent, session_id=sid, workspace=str(workspace),
                                     prompt_file=meta.get("prompt_path"), meta=meta)
@@ -1068,11 +1280,12 @@ class Scheduler:
         """Resume the agent's own session once with a short corrective message (or `prompt`). A resumed chat
         stays kind "chat", so its reply goes to the human, and it does not spend the WP's nudge budget."""
         parent = self.state.run(parent_id) if parent_id else self.state.latest_run(project, mission, wp)
-        if not parent or not parent.workspace or not parent.session_id:
+        sid = (parent.session_id or (parse_session_id(Path(parent.log_path)) if parent.log_path else None)) if parent else None
+        if not parent or not parent.workspace or not sid:
             self.flag(project, mission, wp, "nothing to resume")
             return None
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind=kind,
-                                    parent_id=parent.id, agent=parent.agent, session_id=parent.session_id,
+                                    parent_id=parent.id, agent=parent.agent, session_id=sid,
                                     workspace=parent.workspace, prompt_file=parent.prompt_file, meta=parent.info)
         if prompt is None and parent.role in pl.PHASE_ROLES:
             prompt = (f"Kitty Conductor: {problem or 'please continue.'}\nContinue the {parent.role} phase from where you "
@@ -1082,7 +1295,7 @@ class Scheduler:
             lane = next((w.lane for w in snap.wps if w.wp_id == wp), "?") if snap else "?"
             prompt = NUDGE_PROMPT.format(wp=wp, lane=lane, problem=problem, finish=FINISH[parent.role])
         self._launch(run_id, self.adapter(parent.agent).resume(parent.role, prompt, Path(parent.workspace),
-                                                               parent.session_id,
+                                                               sid,
                                                                self.sandbox(project, mission, run_id, parent.role, wp)))
         self.state.log(f"nudged {parent.agent} (run #{run_id}): {problem[:120]}",
                        project=project, mission=mission, wp=wp)

@@ -15,6 +15,20 @@
     <p class="muted">Implementer and reviewer must be different agents.</p>
   </fieldset>
   <fieldset>
+    <legend>Fallbacks (on usage limit)</legend>
+    {% for name, a in cfg.agents.items() %}
+      <label>{{ name }} <span class="muted">({{ a.kind }})</span>
+        <select name="fallback_{{ name }}">
+          <option value="">(none)</option>
+          {% for other in cfg.agents if other != name %}
+            <option value="{{ other }}" {{ 'selected' if a.fallback == other }}>{{ other }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    {% endfor %}
+    <p class="muted">When a hosted agent hits its usage limit, work routes and hands off to its fallback until quota returns.</p>
+  </fieldset>
+  <fieldset>
     <legend>Limits</legend>
     <label>Max review rejections before blocking <input type="number" min="1" name="max_review_cycles" value="{{ cfg.limits.max_review_cycles }}"></label>
     <label>Nudges per run before asking you <input type="number" min="0" name="max_nudges" value="{{ cfg.limits.max_nudges }}"></label>

@@ -25,9 +25,13 @@ class Runner:
     def start(self, run_id: int, launch: Launch) -> int:
         log = self.log_path(run_id)
         prompt = self.runs_dir / f"{run_id}.prompt.md"
-        prompt.write_text(launch.stdin)  # kept for the run view; also avoids blocking on a pipe
+        prompt.write_text(launch.display_prompt or launch.stdin)  # kept for the run view
+        stdin_path = prompt
+        if launch.display_prompt is not None:
+            stdin_path = self.runs_dir / f"{run_id}.stdin"
+            stdin_path.write_text(launch.stdin)
         env = dict(os.environ, KITTY_CONDUCTOR_RUN=str(run_id), **(launch.env or {}))
-        with prompt.open("rb") as inp, log.open("ab") as out, \
+        with stdin_path.open("rb") as inp, log.open("ab") as out, \
                 (self.runs_dir / f"{run_id}.stderr.log").open("ab") as err:
             proc = subprocess.Popen(
                 launch.argv, cwd=launch.cwd, stdin=inp, stdout=out, stderr=err,
@@ -75,8 +79,11 @@ class Runner:
             err_log = self.runs_dir / f"{run_id}.stderr.log"
             if err_log.exists():
                 error = err_log.read_text(errors="replace")[-2000:] or None
+        extra: dict = {}
+        if res.get("session_id"):
+            extra["session_id"] = res["session_id"]
         self.state.update_run(run_id, status=status, exit_code=code, ended_at=time.time(),
-                              cost_usd=res.get("cost_usd"), summary=res.get("summary"), error=error)
+                              cost_usd=res.get("cost_usd"), summary=res.get("summary"), error=error, **extra)
 
     def stop(self, run_id: int, reason: str = "stopped by user") -> None:
         run = self.state.run(run_id)

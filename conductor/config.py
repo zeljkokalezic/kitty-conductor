@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -12,11 +13,25 @@ ROLES = ("implement", "review")
 
 class AgentCfg(BaseModel):
     binary: str
-    kitty_agent: str = "claude"          # value passed to `spec-kitty ... --agent`
+    adapter: Literal["claude", "agy"] | None = None  # inferred from binary name when omitted
+    kitty_agent: str | None = None       # value passed to `spec-kitty ... --agent` (claude | antigravity)
     health: str | None = None            # "strata" / "maya" -> probe a local model server before dispatch
     max_parallel: int = 1
     model: str | None = None             # optional --model passed to the agent CLI
+    fallback: str | None = None          # another configured agent to use while this agent is at its usage limit
     extra_args: list[str] = Field(default_factory=list)
+
+    @property
+    def kind(self) -> str:
+        if self.adapter is not None:
+            return self.adapter
+        return "agy" if Path(self.binary).name == "agy" else "claude"
+
+    @model_validator(mode="after")
+    def _defaults(self) -> "AgentCfg":
+        if self.kitty_agent is None:
+            self.kitty_agent = "antigravity" if self.kind == "agy" else "claude"
+        return self
 
 
 class Routing(BaseModel):
@@ -119,10 +134,33 @@ class Config(BaseModel):
         for g in (*self.gates.pause_after, *self.gates.pause_before):
             if g not in PHASES:
                 raise ValueError(f"gates: unknown phase {g!r} (phases: {', '.join(PHASES)})")
+        for name, acfg in self.agents.items():
+            if acfg.fallback is not None:
+                if acfg.fallback not in self.agents:
+                    raise ValueError(f"agents.{name}.fallback = {acfg.fallback!r} is not a configured agent")
+                seen = {name}
+                cur: str | None = acfg.fallback
+                while cur is not None:
+                    if cur in seen:
+                        raise ValueError(f"agents.{name}.fallback has a cycle involving {cur!r}")
+                    seen.add(cur)
+                    cur = self.agents[cur].fallback
         for p in self.projects:
             if not (p.path / ".kittify").is_dir():
                 raise ValueError(f"{p.path} is not a spec-kitty project (no .kittify/)")
         return self
+
+    def resolve_fallback(self, agent: str, limited: set[str], healthy: dict[str, bool],
+                         avoid: set[str] = frozenset()) -> str | None:
+        """Walk fallback chain from a limited agent to find the first healthy, non-limited, non-avoided agent."""
+        seen = {agent}
+        cur = self.agents[agent].fallback if agent in self.agents else None
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            if cur not in limited and healthy.get(cur, False) and cur not in avoid:
+                return cur
+            cur = self.agents[cur].fallback if cur in self.agents else None
+        return None
 
     def project(self, name: str) -> ProjectCfg:
         for p in self.projects:
@@ -139,13 +177,22 @@ def load(path: Path) -> Config:
     return cfg
 
 
-def save_routing_and_limits(path: Path, routing: Routing, limits: Limits, gates: Gates | None = None) -> Config:
-    """Rewrite only routing/limits/gates in conductor.yaml, validating before writing."""
+def save_routing_and_limits(path: Path, routing: Routing, limits: Limits, gates: Gates | None = None,
+                            fallbacks: dict[str, str | None] | None = None) -> Config:
+    """Rewrite routing/limits/gates (and optional per-agent fallbacks) in conductor.yaml, validating first."""
     raw = yaml.safe_load(path.read_text()) or {}
     raw["routing"] = routing.model_dump(exclude_none=True)
     raw["limits"] = limits.model_dump()
     if gates is not None:
         raw["gates"] = gates.model_dump()
+    if fallbacks is not None:
+        agents = raw.setdefault("agents", {})
+        for name, fb in fallbacks.items():
+            if name in agents and isinstance(agents[name], dict):
+                if fb:
+                    agents[name]["fallback"] = fb
+                else:
+                    agents[name].pop("fallback", None)
     Config.model_validate(raw)  # raises on invalid combination; file untouched
     path.write_text(yaml.safe_dump(raw, sort_keys=False))
     return load(path)
