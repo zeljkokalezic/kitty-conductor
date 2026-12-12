@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Start the kitty-conductor dashboard in the background with a clean environment.
+# Start the kitty-conductor dashboard with a clean environment, then follow its logs.
 # Strips ANTHROPIC_*/CLAUDE* vars so spawned agents never inherit a local-model
 # base URL or auth from the calling shell.
+#
+#   ./start.sh        start (if needed) and tail the log — Ctrl+C stops tailing only
+#   ./start.sh -d     start detached, print a line and exit
+#
+# The server runs in its own session, so it survives this script exiting or Ctrl+C.
 set -euo pipefail
 
 cd "$(dirname "$0")"
+
+DETACH=0
+[[ "${1:-}" == "-d" || "${1:-}" == "--detach" ]] && DETACH=1
 
 URL="http://127.0.0.1:9300"
 LOG=".conductor/server.log"
@@ -16,7 +24,8 @@ mkdir -p .conductor
 # Already running?
 if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     echo "Conductor already running (pid $(cat "$PIDFILE")) — $URL"
-    exit 0
+    (( DETACH )) && exit 0
+    exec tail -n 50 -F "$LOG"
 fi
 
 [[ -x "$BIN" ]] || { echo "error: $BIN not found — run: .venv/bin/pip install -e '.[dev]'" >&2; exit 1; }
@@ -27,6 +36,8 @@ while IFS= read -r name; do
     strip_args+=("-u" "$name")
 done < <(env | grep -oE '^(ANTHROPIC_[A-Za-z0-9_]+|CLAUDE[A-Za-z0-9_]*)=' | tr -d '=' || true)
 
+echo "---- $(date '+%F %T') starting pid file for conductor.yaml ----" >> "$LOG"
+tail_from=$(( $(wc -l < "$LOG") + 1 ))  # tail only this run's output, keep history
 setsid env "${strip_args[@]}" "$BIN" serve --config conductor.yaml >> "$LOG" 2>&1 &
 echo $! > "$PIDFILE"
 
@@ -39,5 +50,9 @@ done
 if curl -sf -o /dev/null "$URL"; then
     echo "Conductor started (pid $(cat "$PIDFILE")) — $URL"
 else
-    echo "Started (pid $(cat "$PIDFILE")) but $URL not answering yet — check $LOG" >&2
+    echo "Started (pid $(cat "$PIDFILE")) but $URL not answering yet — see log below" >&2
 fi
+
+(( DETACH )) && exit 0
+echo "Following $LOG (Ctrl+C to stop tailing; server keeps running, stop.sh to stop)"
+exec tail -n +"$tail_from" -F "$LOG"
