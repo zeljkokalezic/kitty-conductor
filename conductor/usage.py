@@ -66,6 +66,13 @@ class Usage:
             return False
         return not self.resets_at or self.resets_at > time.time()
 
+    @property
+    def hide_pill(self) -> bool:
+        """Every current window at 100%: nothing to show, the agent is simply out of quota.
+
+        A window counts only while it is current (not reset since the reading)."""
+        return bool(self.windows) and all(not w.expired and w.utilization >= 1.0 for w in self.windows)
+
 
 _AGY_QUOTA_ERR = re.compile(r"RESOURCE_EXHAUSTED|\b429\b|too many requests|quota.*(?:exceeded|exhausted|limit)|"
                             r"(?:rate|usage)\s+limit", re.I)

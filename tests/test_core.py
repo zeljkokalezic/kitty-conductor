@@ -1068,3 +1068,60 @@ def test_header_pills_hide_down_local_models_and_keep_claude_last():
                                                    spec_kitty_health=Health(False, "pytest missing"))
     names = _re.findall(r'class="pill[^"]*"[^>]*>([\w-]+) ·', html)
     assert names == ["claude-strata", "spec-kitty", "claude"]  # maya is down: hidden; claude last even when bad
+
+
+def test_agent_pill_hidden_when_every_usage_window_is_at_100():
+    import re as _re
+    import time
+    from jinja2 import Environment, FileSystemLoader
+    from conductor.health import Health, LOCAL_MODELS
+    from conductor.config import Config
+    from conductor.usage import Usage, Window
+    env = Environment(loader=FileSystemLoader(str(Path(__file__).parent.parent / "conductor/web/templates")))
+    env.filters.update(ago=lambda t: "now", clock=lambda t: "00:00")
+    env.globals["local_models"] = LOCAL_MODELS
+    cfg = Config.model_construct(agents={"claude": AgentCfg(binary="claude"), "claude-maya": AgentCfg(binary="claude-maya")})
+    now = time.time()
+    usage = {
+        "claude": Usage([Window("seven_day", 1.0, now + 3600, "rejected")], "rejected", now + 3600, now),
+        "claude-maya": Usage([Window("seven_day", 0.99, now + 3600, "allowed_warning")], "allowed", now + 3600, now),
+    }
+    health = {"claude": Health(False, "usage limit reached"), "claude-maya": Health(True, "ready")}
+    html = env.get_template("_health.html").render(cfg=cfg, health=health, usage=usage, usage_next_at=0,
+                                                   spec_kitty_health=Health(True, "ok"))
+    names = _re.findall(r'class="pill[^"]*"[^>]*>([\w-]+) ·', html)
+    assert names == ["claude-maya"]  # the 100% agent gets no pill at all; the other keeps its usage bar
+    assert usage["claude"].hide_pill and not usage["claude-maya"].hide_pill
+
+
+def test_empty_turn_run_is_failed_not_succeeded(tmp_path):
+    from conductor.runner import Runner
+    st = State(tmp_path / "db")
+    runner = Runner(st, tmp_path)
+    empty = st.add_run(project="p", mission="m", wp="WP01", role="implement", kind="primary", agent="strata")
+    tool = st.add_run(project="p", mission="m", wp="WP02", role="implement", kind="primary", agent="strata")
+    text = st.add_run(project="p", mission="m", wp="WP03", role="implement", kind="primary", agent="strata")
+    runner.log_path(empty).write_text(
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "x"}]}}) + "\n")
+    runner.log_path(tool).write_text(
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]}}) + "\n")
+    runner.log_path(text).write_text(json.dumps({"type": "result", "is_error": False, "result": "WP03 done"}) + "\n")
+    # exit-0 paths through _finish, mirroring reap(): the empty run is failed with an explanation
+    for rid in (empty, tool, text):
+        err = runner._empty_error(rid)
+        runner._finish(rid, 0, "failed" if err else "succeeded", err)
+    assert st.run(empty).status == "failed" and "empty turn" in st.run(empty).error
+    assert st.run(tool).status == "succeeded"
+    assert st.run(text).status == "succeeded" and st.run(text).summary == "WP03 done"
+
+
+def test_missing_or_empty_log_counts_as_an_empty_turn(tmp_path):
+    # reap() only judges ended runs, and an exited agent that left nothing behind is the empty turn
+    from conductor.runner import Runner
+    st = State(tmp_path / "db")
+    runner = Runner(st, tmp_path)
+    missing = st.add_run(project="p", mission="m", wp="WP01", role="review", kind="nudge", agent="claude")
+    empty_log = st.add_run(project="p", mission="m", wp="WP02", role="review", kind="nudge", agent="claude")
+    runner.log_path(empty_log).write_text("")
+    assert "empty turn" in runner._empty_error(missing)  # the run never even wrote a log
+    assert "empty turn" in runner._empty_error(empty_log)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -10,6 +11,9 @@ from pathlib import Path
 
 from .agents import USAGE_LIMIT, Launch, parse_result
 from .state import State
+
+EMPTY_OUTPUT = ("agent ended with an empty turn: exit 0 but no final message and no tool call "
+                "(the model ended its turn after thinking; nudge to retry)")
 
 
 class Runner:
@@ -55,7 +59,8 @@ class Runner:
                     continue
                 # It ran to the end if its log has a result event (adopted across a conductor restart).
                 ended_ok = "is_error" in parse_result(self.log_path(run.id))
-                self._finish(run.id, None, "succeeded" if ended_ok else "lost")
+                self._finish(run.id, None, "succeeded" if ended_ok else "lost",
+                             None if ended_ok else self._empty_error(run.id))
                 ended.append(run.id)
                 continue
             code = proc.poll()
@@ -65,9 +70,45 @@ class Runner:
                     ended.append(run.id)
                 continue
             self._procs.pop(run.id, None)
-            self._finish(run.id, code, "succeeded" if code == 0 else "failed")
+            if code == 0:
+                empty = self._empty_error(run.id)
+                self._finish(run.id, code, "failed" if empty else "succeeded", empty)
+            else:
+                self._finish(run.id, code, "failed")
             ended.append(run.id)
         return ended
+
+    def _empty_error(self, run_id: int) -> str | None:
+        """None if the agent's run log delivered something; the empty-run error string otherwise.
+
+        A run whose agent exited 0 but produced neither a final message nor a tool call: seen with
+        local-model endpoints (Strata/Maya), where the model thinks for minutes and ends the turn with
+        nothing. The exit code alone would record it as a success; the log tail says what was delivered.
+        A non-empty `result` event (the agent's final message) counts as output. Only called for runs
+        that already ended, so a missing log is just as empty as an empty one."""
+        log = self.log_path(run_id)
+        try:
+            size = log.stat().st_size
+        except OSError:
+            size = 0
+        if size == 0:
+            return EMPTY_OUTPUT
+        res = parse_result(log)
+        if (res.get("text") or "").strip():
+            return None
+        with log.open("rb") as fh:
+            fh.seek(max(0, size - 512_000))
+            tail = fh.read().decode("utf-8", "replace")
+        for line in reversed(tail.splitlines()):
+            if '"tool_use"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") == "assistant":
+                return None
+        return EMPTY_OUTPUT
 
     def _finish(self, run_id: int, code: int | None, status: str, error: str | None = None) -> None:
         res = parse_result(self.log_path(run_id))
