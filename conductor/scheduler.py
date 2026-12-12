@@ -253,6 +253,14 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             avoid = (run.agent,) if run and run.role == "implement" else (impl_agent,) if impl_agent else ()
             kind = "review"
             agent, _ = pick(cfg.routing.review, avoid=avoid)
+            if agent in limited and avoid:
+                # Quota exception: the routed reviewer is out of quota and its only available fallback
+                # is the implementer. Let it review its own WP now rather than hold the mission until
+                # the limit clears — a self-review beats a stalled build.
+                fb = (fallbacks.get(cfg.routing.review) if fallbacks is not None
+                      else cfg.resolve_fallback(cfg.routing.review, limited, healthy))
+                if fb and fb in avoid and healthy.get(fb, False):
+                    agent = fb
         elif w.lane == "in_review":
             if run is None or run.role != "review":
                 continue  # someone else is reviewing
@@ -288,6 +296,12 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         else:
             continue
 
+        if agent in limited and (run is None or run.status != "killed"):
+            # The picked agent is out of quota and no eligible alternative exists (no fallback, or the
+            # fallback is the implementer itself, which may not review): say once why the WP waits,
+            # instead of skipping it in silence. The dispatch retries itself when the limit clears.
+            actions.append(Action("hold", w.wp_id, agent))
+            continue
         if not healthy.get(agent, False) or cap.get(agent, 0) <= 0:
             continue
         cap[agent] -= 1

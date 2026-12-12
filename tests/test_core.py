@@ -56,6 +56,26 @@ def test_for_review_goes_to_reviewer(cfg):
     assert d(cfg, s, {"WP01": run(outcome={"status": "done"})}) == [("review", "WP01", "claude")]
 
 
+def test_reviewer_at_its_limit_held_or_self_review_exception(cfg):
+    # The reviewer (claude) is out of quota; the only fallback would be strata, which implemented
+    # WP01. A held WP is never a silent skip, and with a fallback configured the quota exception
+    # lets the implementer review its own WP instead of stalling the build.
+    from conductor.config import Config as C
+    cfg_fallback = C(projects=cfg.projects,
+                     agents={"strata": AgentCfg(binary="claude-strata"),
+                             "claude": AgentCfg(binary="claude", max_parallel=2, fallback="strata")},
+                     routing=cfg.routing, limits=cfg.limits)
+    s = snap(WPInfo("WP01", "for_review", []))
+    impl = run(outcome={"status": "done"})  # implement by strata
+    # no fallback configured: claude is the only reviewer, it is limited → held with an explanation
+    assert d(cfg, s, {"WP01": impl}, limited={"claude"}) == [("hold", "WP01", "claude")]
+    # quota exception: strata is claude's fallback → it reviews its own WP now
+    assert d(cfg_fallback, s, {"WP01": impl}, limited={"claude"}) == [("review", "WP01", "strata")]
+    # the exception only covers the implementer fallback: an unrelated healthy agent is not dragged in
+    assert d(cfg, s, {"WP01": impl}, limited={"claude"}) == [("hold", "WP01", "claude")]
+    # reviewer not limited: the implementer never reviews, no exception needed
+    assert d(cfg_fallback, s, {"WP01": impl}) == [("review", "WP01", "claude")]
+
 
 def test_run_ended_without_hand_off_nudges_then_conductor_submits(cfg):
     s = snap(WPInfo("WP01", "in_progress", []))

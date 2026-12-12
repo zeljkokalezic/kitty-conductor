@@ -22,7 +22,8 @@ agents:
 
 routing:
   implement: claude-strata
-  review: claude              # must differ from implement
+  review: claude              # should differ from implement; at its usage limit, claude's fallback
+                              # (even the implementer) reviews instead of holding the build
 
 limits:
   max_review_cycles: 3        # rejections before the WP is moved to blocked

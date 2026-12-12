@@ -237,7 +237,8 @@ exec claude "$@"
 
 Put both on your `PATH` (e.g. `~/.local/bin`) and reference them as `binary:` in `conductor.yaml`.
 Local agents are free to run as much as you like — a good fit for `routing.implement`, with a hosted
-Claude agent as the reviewer (`routing.review` must differ from `implement`).
+Claude agent as the reviewer (`routing.review` should differ from `implement`; when the reviewer is at
+its usage limit, its fallback — even the implementer — reviews instead of stalling the build).
 
 ## Antigravity agent (agy)
 
@@ -278,9 +279,16 @@ agents:
 While an agent is `limited`, new dispatches (WPs and phases) route to its fallback, and runs the limit
 cut off mid-turn — plus queued chat messages — are **handed off** to it with a note to pick up whatever
 artifacts were already written. The fallback must be healthy (a local agent's model loaded), not itself
-limited, not the WP's own implementer (the self-review guard), and it consumes one of its `max_parallel`
-slots. Self-fallbacks and cycles are rejected at config load. Once the primary's quota resets, new work
-routes back to it automatically; with no usable fallback, work is held as before.
+limited, and it consumes one of its `max_parallel` slots. Self-fallbacks and cycles are rejected at
+config load. Once the primary's quota resets, new work routes back to it automatically; with no usable
+fallback, work is held (and the WP says why it waits) instead of being silently skipped.
+
+**Self-review exception.** Normally a WP is never reviewed by its own implementer (the self-review
+guard), so a review routes to `routing.review` and its fallback only if that is someone else. But when
+the routed reviewer is at its usage limit and its only available fallback *is* the implementer, the
+conductor makes an exception: the implementer reviews its own WP right away rather than holding the
+whole build until the limit clears. A self-review beats a stalled mission — and once quota resets, new
+reviews route back to the proper reviewer.
 
 ## The pipeline
 ```
