@@ -125,7 +125,9 @@ def latest(logs: list[tuple[int, Path]]) -> Usage | None:
 
 
 # ---- `claude -p /usage` -----------------------------------------------------------------------
-_USAGE_LINE = re.compile(r"^Current (session|week)(?: \(([^)]*)\))?:\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+?))?\s*$",
+# Newer Claude Code inserts extra segments between "used" and "resets" ("· 1h 23m of 5h", "· day 7 of 7"),
+# so anything on the line between them is skipped.
+_USAGE_LINE = re.compile(r"^Current (session|week)(?: \(([^)]*)\))?:\s*(\d+(?:\.\d+)?)% used(?:[^\n]*?resets\s+(.+?))?\s*$",
                          re.M)
 _RESET = re.compile(r"^(?:(?P<mon>[A-Z][a-z]{2}) (?P<day>\d{1,2}),?\s+)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>am|pm)"
                     r"(?:\s*\((?P<tz>[^)]+)\))?", re.I)

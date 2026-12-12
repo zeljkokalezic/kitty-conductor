@@ -334,6 +334,13 @@ def test_parse_claude_usage_command_output():
     assert u.status == "rejected" and u.limited  # one exhausted window blocks dispatch
     assert parse_usage_text("Login required", now) is None
 
+    # Newer output adds segments between "used" and "resets" ("1h 23m of 5h", "day 7 of 7")
+    text = ("Current session: 4% used · 1h 23m of 5h · resets Dec 12, 10:20pm (Europe/Belgrade)\n"
+            "Current week (all models): 84% used · day 7 of 7 · resets Dec 13, 6am (Europe/Belgrade)")
+    u = parse_usage_text(text, now)
+    assert [(w.label, w.pct) for w in u.windows] == [("5h", 4), ("7d", 84)]
+    assert datetime.fromtimestamp(u.windows[0].resets_at, ZoneInfo("Europe/Belgrade")).strftime("%d %H:%M") == "12 22:20"
+
 
 def test_notes_never_carry_issue_like_refs(monkeypatch, tmp_path):
     import subprocess
