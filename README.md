@@ -237,8 +237,9 @@ exec claude "$@"
 
 Put both on your `PATH` (e.g. `~/.local/bin`) and reference them as `binary:` in `conductor.yaml`.
 Local agents are free to run as much as you like — a good fit for `routing.implement`, with a hosted
-Claude agent as the reviewer (`routing.review` should differ from `implement`; when the reviewer is at
-its usage limit, its fallback — even the implementer — reviews instead of stalling the build).
+Claude agent as the reviewer (`routing.review` should differ from `implement`; pick a stronger agent
+for review — if the reviewer is at its usage limit and no other agent can take over, the implementer
+self-reviews its own work package to avoid a stall, but that is no substitute for a strong reviewer).
 
 ## Antigravity agent (agy)
 
@@ -283,12 +284,13 @@ limited, and it consumes one of its `max_parallel` slots. Self-fallbacks and cyc
 config load. Once the primary's quota resets, new work routes back to it automatically; with no usable
 fallback, work is held (and the WP says why it waits) instead of being silently skipped.
 
-**Self-review exception.** Normally a WP is never reviewed by its own implementer (the self-review
-guard), so a review routes to `routing.review` and its fallback only if that is someone else. But when
-the routed reviewer is at its usage limit and its only available fallback *is* the implementer, the
-conductor makes an exception: the implementer reviews its own WP right away rather than holding the
-whole build until the limit clears. A self-review beats a stalled mission — and once quota resets, new
-reviews route back to the proper reviewer.
+**Self-review when the reviewer is out of quota.** Normally a WP is not reviewed by its own implementer,
+but when the routed reviewer is at its usage limit and the only available fallback *is* the implementer,
+the conductor makes an exception: the implementer reviews (or finishes reviewing) its own WP right away
+rather than stalling the whole build until the limit clears. Once quota resets, reviews route back to the
+proper reviewer. Still, prefer a **smarter agent for review** — self-review is a stall-breaker, not a
+quality guarantee: route `routing.review` to your strongest agent, and point its fallback chain at
+someone else where you can.
 
 ## The pipeline
 ```

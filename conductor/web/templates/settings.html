@@ -12,7 +12,9 @@
     <label>Reviewer
       <select name="review">{% for n in cfg.agents %}<option {{ 'selected' if cfg.routing.review == n }}>{{ n }}</option>{% endfor %}</select>
     </label>
-    <p class="muted">Implementer and reviewer must be different agents.</p>
+    <p class="muted">Implementer and reviewer must be different agents. Use a <strong>smarter agent for
+      review</strong>: when the reviewer is at its usage limit and no other agent can take over, the
+      implementer reviews its own work package — a stall-breaker, not a quality guarantee.</p>
   </fieldset>
   <fieldset>
     <legend>Fallbacks (on usage limit)</legend>

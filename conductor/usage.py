@@ -68,9 +68,12 @@ class Usage:
 
     @property
     def hide_pill(self) -> bool:
-        """Every current window at 100%: nothing to show, the agent is simply out of quota.
+        """Nothing to show while the agent is simply out of quota: either the reading rejects it (with the
+        reset still in the future), or every current window sits at 100%.
 
         A window counts only while it is current (not reset since the reading)."""
+        if self.limited:
+            return True
         return bool(self.windows) and all(not w.expired and w.utilization >= 1.0 for w in self.windows)
 
 

@@ -77,6 +77,26 @@ def test_reviewer_at_its_limit_held_or_self_review_exception(cfg):
     assert d(cfg_fallback, s, {"WP01": impl}) == [("review", "WP01", "claude")]
 
 
+def test_cut_off_review_hands_off_to_implementer_when_it_is_the_only_fallback(cfg):
+    # A review run the limit cut off, in_review: the only available fallback is the implementer,
+    # so the implementer finishes its own review rather than the mission waiting for quota.
+    from conductor.config import Config as C
+    cfg_fallback = C(projects=cfg.projects,
+                     agents={"strata": AgentCfg(binary="claude-strata"),
+                             "claude": AgentCfg(binary="claude", max_parallel=2, fallback="strata")},
+                     routing=cfg.routing, limits=cfg.limits)
+    s = snap(WPInfo("WP01", "in_review", []))
+    cut = run(id=9, role="review", agent="claude", status="failed", error="usage_limit_reached")
+    # no fallback configured → held
+    assert [(a.kind, a.agent) for a in decide(
+        s, {"WP01": cut}, {}, {}, cfg, CAP, OK, set(), limited={"claude"},
+        implementers={"WP01": "strata"})] == [("hold", "claude")]
+    # strata is claude's only fallback → it takes over its own review
+    assert [(a.kind, a.wp, a.agent) for a in decide(
+        s, {"WP01": cut}, {}, {}, cfg_fallback, CAP, OK, set(), limited={"claude"},
+        implementers={"WP01": "strata"})] == [("handoff", "WP01", "strata")]
+
+
 def test_run_ended_without_hand_off_nudges_then_conductor_submits(cfg):
     s = snap(WPInfo("WP01", "in_progress", []))
     assert d(cfg, s, {"WP01": run()}) == [("nudge", "WP01", "strata")]
@@ -1070,7 +1090,7 @@ def test_header_pills_hide_down_local_models_and_keep_claude_last():
     assert names == ["claude-strata", "spec-kitty", "claude"]  # maya is down: hidden; claude last even when bad
 
 
-def test_agent_pill_hidden_when_every_usage_window_is_at_100():
+def test_agent_pill_hidden_when_out_of_quota():
     import re as _re
     import time
     from jinja2 import Environment, FileSystemLoader
@@ -1083,15 +1103,23 @@ def test_agent_pill_hidden_when_every_usage_window_is_at_100():
     cfg = Config.model_construct(agents={"claude": AgentCfg(binary="claude"), "claude-maya": AgentCfg(binary="claude-maya")})
     now = time.time()
     usage = {
-        "claude": Usage([Window("seven_day", 1.0, now + 3600, "rejected")], "rejected", now + 3600, now),
+        # claude: weekly window rejected at 100%, but its 5h window still reads 98% — out of quota anyway
+        "claude": Usage([Window("five_hour", 0.98, now + 3600, "allowed_warning"),
+                         Window("seven_day", 1.0, now + 2 * 3600, "rejected")], "rejected", now + 2 * 3600, now),
         "claude-maya": Usage([Window("seven_day", 0.99, now + 3600, "allowed_warning")], "allowed", now + 3600, now),
     }
     health = {"claude": Health(False, "usage limit reached"), "claude-maya": Health(True, "ready")}
     html = env.get_template("_health.html").render(cfg=cfg, health=health, usage=usage, usage_next_at=0,
                                                    spec_kitty_health=Health(True, "ok"))
     names = _re.findall(r'class="pill[^"]*"[^>]*>([\w-]+) ·', html)
-    assert names == ["claude-maya"]  # the 100% agent gets no pill at all; the other keeps its usage bar
+    assert names == ["claude-maya"]  # the out-of-quota agent gets no pill; the other keeps its usage bar
     assert usage["claude"].hide_pill and not usage["claude-maya"].hide_pill
+    # every window at 100% hides the pill even without a rejected reading
+    full = Usage([Window("seven_day", 1.0, now + 3600, "allowed")], "allowed", now + 3600, now)
+    assert full.hide_pill
+    # a rejected reading whose reset time has passed is stale, not out of quota: pill stays
+    passed = Usage([Window("seven_day", 1.0, now - 60, "rejected")], "rejected", now - 60, now)
+    assert not passed.limited and not passed.hide_pill
 
 
 def test_empty_turn_run_is_failed_not_succeeded(tmp_path):

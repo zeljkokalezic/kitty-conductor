@@ -256,7 +256,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             if agent in limited and avoid:
                 # Quota exception: the routed reviewer is out of quota and its only available fallback
                 # is the implementer. Let it review its own WP now rather than hold the mission until
-                # the limit clears — a self-review beats a stalled build.
+                # the limit clears — a self-review beats a stalled build (route review to a smarter
+                # agent when you can; this is a stall-breaker, not a quality guarantee).
                 fb = (fallbacks.get(cfg.routing.review) if fallbacks is not None
                       else cfg.resolve_fallback(cfg.routing.review, limited, healthy))
                 if fb and fb in avoid and healthy.get(fb, False):
@@ -272,6 +273,13 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             elif run.status != "killed" and run.agent in limited:
                 avoid = (impl_agent,) if impl_agent else ()
                 fb, is_fb = pick(run.agent, avoid=avoid)
+                if not is_fb:
+                    # Quota exception, same as for_review: the cut-off review's only available fallback
+                    # is the implementer — let it finish its own review instead of holding the mission.
+                    fb2 = (fallbacks.get(run.agent) if fallbacks is not None
+                           else cfg.resolve_fallback(run.agent, limited, healthy))
+                    if fb2 and fb2 in avoid and healthy.get(fb2, False):
+                        fb, is_fb = fb2, True
                 if is_fb:
                     kind, agent = "handoff", fb
                 else:
@@ -298,8 +306,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
 
         if agent in limited and (run is None or run.status != "killed"):
             # The picked agent is out of quota and no eligible alternative exists (no fallback, or the
-            # fallback is the implementer itself, which may not review): say once why the WP waits,
-            # instead of skipping it in silence. The dispatch retries itself when the limit clears.
+            # only fallback is unhealthy): say once why the WP waits, instead of skipping it in
+            # silence. The dispatch retries itself when the limit clears.
             actions.append(Action("hold", w.wp_id, agent))
             continue
         if not healthy.get(agent, False) or cap.get(agent, 0) <= 0:

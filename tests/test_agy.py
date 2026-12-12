@@ -309,11 +309,12 @@ def test_decide_fallback_routes_and_hands_off_until_primary_returns(fb_cfg):
         s_inrev, {"WP01": cut_chat}, {}, {}, fb_cfg, cap, ok, set(), limited={"claude"}
     )] == [("handoff", "WP01", "antigravity", 6)]
 
-    # Self-review guard: if antigravity implemented WP01, claude limited does NOT hand off review to antigravity
-    assert decide(
+    # Self-review allowed: if antigravity implemented WP01 and is claude's only fallback, the cut-off
+    # review hands off to antigravity (it finishes its own review) instead of holding the mission
+    assert [(a.kind, a.wp, a.agent) for a in decide(
         s_inrev, {"WP01": cut_rev}, {}, {}, fb_cfg, cap, ok, set(), limited={"claude"},
         implementers={"WP01": "antigravity"},
-    )[0].kind == "hold"
+    )] == [("handoff", "WP01", "antigravity")]
 
     # Both claude and antigravity limited -> falls back to hold
     assert [(a.kind, a.wp, a.agent) for a in decide(
