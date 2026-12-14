@@ -660,6 +660,8 @@ def create_app(cfg_path: Path) -> FastAPI:
             body = await request.json()
         except ValueError:
             body = {}
+        if not isinstance(body, dict):
+            body = {}
         try:
             result = await sched.wp_command(run, action, note=str(body.get("note") or ""),
                                             reason=str(body.get("reason") or ""),

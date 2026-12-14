@@ -88,8 +88,17 @@ def test_agent_cfg_infers_agy_and_validates_fallbacks(tmp_path):
                routing=Routing(implement="a", review="b"))
 
 
-def test_repo_conductor_yaml_loads_with_antigravity_agent():
-    cfg = config_mod.load(Path(__file__).parent.parent / "conductor.yaml")
+def test_repo_conductor_yaml_loads_with_antigravity_agent(tmp_path):
+    # The repo's conductor.yaml is a real setup: its projects point at folders on the author's machine. Check
+    # everything else in it (agents, routing, fallbacks, limits) against a stand-in project, so it runs anywhere.
+    import yaml
+    raw = yaml.safe_load((Path(__file__).parent.parent / "conductor.yaml").read_text())
+    (tmp_path / "proj" / ".kittify").mkdir(parents=True)
+    raw["projects"] = [{"path": str(tmp_path / "proj")}]
+    raw["data_dir"] = str(tmp_path / "data")
+    copy = tmp_path / "conductor.yaml"
+    copy.write_text(yaml.safe_dump(raw))
+    cfg = config_mod.load(copy)
     assert "antigravity" in cfg.agents
     assert cfg.agents["antigravity"].kind == "agy"
     # Fallback targets are user-editable via /settings; only check validity.
@@ -376,7 +385,17 @@ def test_scheduler_handoff_and_message_delivery_on_fallback(tmp_path, fb_cfg):
     assert "option A" in launched[-1][1].display_prompt
 
 
-def test_settings_and_health_pill_with_antigravity(tmp_path):
+def test_settings_and_health_pill_with_antigravity(tmp_path, monkeypatch):
+    # The app's background loop probes every agent (health checks, usage polls) and publishes the results,
+    # which would replace the state set below with whatever this machine has installed. Probe fakes instead.
+    from conductor import health as health_mod
+    agy_usage = usage.Usage([usage.Window("7d", 0.31, 4102444800, "allowed")], "allowed", None, time.time(),
+                            source="agy usage")
+    monkeypatch.setattr(health_mod, "check", lambda a: Health(True, "ready"))
+    monkeypatch.setattr(usage, "poll", lambda binary, cwd, timeout=60, kind="claude", model=None: (
+        usage.Usage(agy_usage.windows, "allowed", None, time.time(), source="agy usage") if kind == "agy" else
+        usage.Usage([usage.Window("5h", 1.0, 4102444800, "rejected")], "rejected", 4102444800, time.time(),
+                    source="usage command")))
     (tmp_path / ".kittify").mkdir()
     cfg_path = tmp_path / "conductor.yaml"
     cfg_path.write_text(

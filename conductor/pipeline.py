@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from .frameworks.base import PhaseProgress, PhaseSpec, PipelineConfig
 
@@ -179,6 +180,21 @@ def current_phase(st, spec: PipelineConfig | None = None) -> str | None:
     return next((p for p in _spec(spec).ids if not phase_done(p, st)), None)
 
 
+def effective_gates(gates, spec: PipelineConfig | None = None):
+    """The gates that apply to this framework's missions. A list that names none of its phases was written for
+    another framework (a conductor.yaml from before OpenSpec lists only spec-kitty's), so the framework's own
+    defaults apply; an empty list still means no gates."""
+    sp = _spec(spec)
+    after, before = list(gates.pause_after), list(gates.pause_before)
+    if after and not set(after) & set(sp.ids):
+        after = list(sp.default_pause_after)
+    if before and not set(before) & set(sp.ids):
+        before = list(sp.default_pause_before)
+    if (after, before) == (list(gates.pause_after), list(gates.pause_before)):
+        return gates
+    return SimpleNamespace(pause_after=after, pause_before=before)
+
+
 def gate_for(phase: str, st, gates, approvals: set[str], spec: PipelineConfig | None = None) -> str | None:
     """The approval the human owes before `phase` may start, if any: 'after:<prev>' or 'before:<phase>'.
     An after-gate only applies to the phase right after it, so missions already past it are not stopped.
@@ -286,6 +302,7 @@ def next_phase(st, approvals: set[str], gates, latest: dict, flags: dict,
     (spec-kitty's when omitted)."""
     sp = _spec(spec)
     pr = progress_of(st, sp)
+    gates = effective_gates(gates, sp)
     ids, labels, artifacts = sp.ids, sp.labels, sp.artifacts
     working = next((ph for ph, r in latest.items() if r is not None and r.active), None)
     if working:  # never gate, dispatch or finish while any agent is still working on this mission

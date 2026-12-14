@@ -387,7 +387,11 @@ class Scheduler:
         return self.fw(project).is_phase(key)
 
     def _phase_busy(self, project: str, active: list[Run] | None = None) -> bool:
-        """Phases share the main checkout (and its git commits): one phase run at a time per project."""
+        """Phases share the main checkout (and its git commits): one phase run at a time per project. The
+        conductor's own merge (an auto phase, not a run) counts too."""
+        spec = self.spec(project)
+        if any(p == project and getattr(spec.phase(ph), "auto", False) for p, _m, ph in self.dispatching):
+            return True
         runs = self.state.runs(active=True) if active is None else active
         return any(r.project == project and self.is_phase(project, r.role) for r in runs)
 

@@ -361,7 +361,9 @@ Propose → Build (WP loop) → Merge → Archive
   `kitty-conductor wp submit | approve | reject --feedback-file F | block --reason R`; the conductor checks
   the run's role, and `submit` refuses until the WP's tasks are ticked, the worktree is clean and there is a
   new commit. Review feedback is kept under `<data_dir>/reviews/<project>/<change>/`.
-- **Gates:** `after:propose` and `before:merge` by default. Gates on phases a framework lacks never apply.
+- **Gates:** `after:propose` and `before:merge` by default. Gates on phases a framework lacks never apply, and a
+  `pause_after` or `pause_before` list that names none of a framework's phases (one written for spec-kitty only)
+  leaves that framework its own defaults. An empty list still means no gates.
 
 ## The WP loop (Build)
 It watches every work package (WP) and dispatches headless agents: implementation goes to one agent,

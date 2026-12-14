@@ -376,6 +376,9 @@ def test_auto_merge_phase_flags_refusals_then_merges(app_and_repo):
     app, repo = app_and_repo
     sched = app.state.sched
     fw = sched.fw(repo.name)
+    sched.dispatching.add((repo.name, "add-mul", "merge"))  # the conductor's own merge holds the checkout
+    assert sched._phase_busy(repo.name) and not sched._phase_busy("sk")
+    sched.dispatching.discard((repo.name, "add-mul", "merge"))
     assert asyncio.run(sched.run_auto_phase(repo.name, "add-mul", "merge")) is None
     assert "NOT_APPROVED" in sched.state.flags(repo.name, "add-mul")["merge"]["reason"]
     wt = Path(fw.prepare_action(repo, "add-mul", "WP01", "implement", "strata").workspace_path)
@@ -436,3 +439,20 @@ def test_unblocked_wp_needs_a_new_commit_and_relative_data_dir_works(repo, tmp_p
         fw.submit_for_review(repo, "add-mul", "WP01", "claude")
     assert e.value.code == "NO_COMMITS"
     assert fw.wp_detail(repo, "add-mul", "WP01")["frontmatter"]["title"] == "All tasks"
+
+
+def test_proposal_without_tasks_is_not_ready_to_build(repo, osf):
+    make_change(repo, tasks="## 1. Core\nWrite the code.\n\n## Workflow follow-up\n- [ ] archive it\n")
+    wps, _ = osf.mission_state(repo, "add-mul")
+    assert wps == [] and not osf.phase_progress(repo, "add-mul", [], set()).done["propose"]
+    (repo / "openspec" / "changes" / "add-mul" / "tasks.md").write_text("## 1. Core\n- [ ] 1.1 Write the code\n")
+    assert osf.phase_progress(repo, "add-mul", [], set()).done["propose"]
+
+
+def test_wp_endpoint_ignores_a_body_that_is_not_an_object(app_and_repo):
+    from fastapi.testclient import TestClient
+    app, repo = app_and_repo
+    rid = app.state.sched.state.add_run(project=repo.name, mission="add-mul", wp="WP01", role="review",
+                                        agent="claude", session_id="s", workspace=str(repo))
+    r = TestClient(app).post("/api/wp/approve", json=["x"], headers={"X-Conductor-Run": str(rid)})
+    assert r.status_code == 400 and "WRONG_LANE" in r.json()["error"]

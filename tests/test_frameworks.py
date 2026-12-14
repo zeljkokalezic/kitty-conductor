@@ -92,9 +92,13 @@ def test_openspec_pipeline_walks_propose_gate_build_gate_merge_archive():
     a = np_os(os_(propose=True, build=True, merge=True), approvals={"after:propose", "before:merge"})
     assert (a.kind, a.phase) == ("dispatch", "archive")
     assert np_os(os_(propose=True, build=True, merge=True, archive=True)).kind == "complete"
-    # without gates it runs straight through; spec-kitty-only gates never stop OpenSpec
-    free = Gates(pause_after=["specify", "plan", "tasks"], pause_before=["accept"])
+    # without gates it runs straight through
+    free = Gates(pause_after=[], pause_before=[])
     assert np_os(os_(propose=True), gates=free).kind == "build"
+    # gates written only for spec-kitty (an older conductor.yaml) leave OpenSpec its own defaults
+    old_style = Gates(pause_after=["specify", "plan", "tasks"], pause_before=["accept"])
+    assert np_os(os_(propose=True), gates=old_style).reason == "after:propose"
+    assert np_os(os_(propose=True, build=True), approvals={"after:propose"}, gates=old_style).reason == "before:merge"
 
 
 def test_spec_kitty_build_is_never_gated():

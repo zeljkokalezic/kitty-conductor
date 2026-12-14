@@ -32,7 +32,7 @@ OPENSPEC_PIPELINE = PipelineConfig(
     framework="openspec",
     phases=(
         PhaseSpec("propose", "Propose", "design",
-                  "proposal.md, specs/, design.md and tasks.md (openspec status: planning complete)",
+                  "proposal.md, specs/, design.md and tasks.md with `- [ ]` tasks (openspec status: planning complete)",
                   confirm_marker=True),
         PhaseSpec("build", "Build", "build", "all WPs approved"),
         PhaseSpec("merge", "Merge", "closeout", "openspec/<change> merged into the base branch", auto=True),
@@ -107,8 +107,8 @@ CHAT_PROMPT = (
     "---\nDo what they ask and reply briefly; they read your final message on the dashboard and can answer it. "
     "Start servers and other long-running processes with `{service} start -- <command>` so they stay up while "
     "the human uses them. If they answer a question, continue your work from there. If they confirm the work "
-    "is complete, finish as your instructions say (for a work package: the `kitty-conductor wp` command). If "
-    "you need more from them, end your reply with your question."
+    "is complete, finish as your instructions say (for a work package: `" + WP_BIN + " submit` or "
+    "`approve`/`reject`). If you need more from them, end your reply with your question."
 )
 NUDGE_PROMPT = (
     "Kitty Conductor check: your session ended but {wp} is still in lane '{lane}'. {problem}\n"
@@ -536,7 +536,8 @@ class OpenSpecFramework:
         d = self.active_dir(project, mission)
         if not d.is_dir():
             return None
-        sig = max((f.stat().st_mtime for f in d.rglob("*") if f.is_file()), default=0.0)
+        # every file and its mtime: a deleted or added document changes the key, not only a newer edit
+        sig = tuple(sorted((str(f), f.stat().st_mtime) for f in d.rglob("*") if f.is_file()))
         key = (str(project), mission)
         hit = self._status_cache.get(key)
         if hit and hit[0] == sig:
@@ -549,14 +550,16 @@ class OpenSpecFramework:
         return st
 
     def planning_complete(self, project: Path, mission: str) -> bool:
+        """The proposal is ready to build: OpenSpec says planning is complete (without the CLI: proposal.md is
+        there), and tasks.md has checkbox tasks, without which there would be no work package to build."""
         if self.is_archived(project, mission):
             return True
-        st = self._status(project, mission)
-        if st is not None:
-            return st["planning_complete"]
-        d = self.active_dir(project, mission)   # CLI unavailable: the default schema's documents
+        d = self.active_dir(project, mission)
         tasks, _ = parse_tasks((d / "tasks.md").read_text(errors="replace")) if (d / "tasks.md").exists() else ([], [])
-        return (d / "proposal.md").exists() and bool(tasks)
+        if not tasks:
+            return False
+        st = self._status(project, mission)
+        return st["planning_complete"] if st is not None else (d / "proposal.md").exists()
 
     def phase_progress(self, project: Path, mission: str, lanes: list[str], unconfirmed: set[str]) -> PhaseProgress:
         archived = self.is_archived(project, mission)
@@ -853,14 +856,20 @@ class OpenSpecFramework:
             raise FrameworkError("MERGE_FAILED", f"git merge {branch} failed and was aborted: "
                                                  f"{(proc.stdout + proc.stderr).strip()[-800:]}")
         head = self._git(project, "rev-parse", "HEAD").stdout.strip()
+        leftovers = []
         if (wt / ".git").exists():
-            self._git(project, "worktree", "remove", str(wt), check=False)
-        self._git(project, "branch", "-d", branch, check=False)
+            rm = self._git(project, "worktree", "remove", str(wt), check=False)
+            if rm.returncode:
+                leftovers.append(f"the worktree {wt} was not removed ({(rm.stderr or rm.stdout).strip()[-200:]})")
+        br = self._git(project, "branch", "-d", branch, check=False)
+        if br.returncode:
+            leftovers.append(f"the branch {branch} was not deleted ({(br.stderr or br.stdout).strip()[-200:]})")
         for w in wps:
             if w.lane != "done":
                 self._move(project, mission, w.wp_id, "done", actor, f"merged into {base}")
         self._set_meta(project, mission, merged_at=str(time.time()), merge_commit=head)
-        return f"merged {branch} into {base} ({head[:10]})"
+        text = f"merged {branch} into {base} ({head[:10]})"
+        return text + ("; clean up by hand: " + "; ".join(leftovers) if leftovers else "")
 
     # ---- prompts -------------------------------------------------------------------------------
     def phase_prompt(self, project: Path, mission: str, phase: str, brief: str = "", python: bool | None = None) -> str:
