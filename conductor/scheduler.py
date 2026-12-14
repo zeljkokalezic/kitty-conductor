@@ -169,10 +169,12 @@ def check_failures(runs: list[Run]) -> int:
 def check_fix_prompt(wp: str, command: str, run: Run, lane: str = "for_review") -> str:
     """What the implementer's own session is told when the check gate fails on its hand-off."""
     how = run.error or (f"exit {run.exit_code}" if run.exit_code is not None else "failed")
+    output = run.summary or "(no output)"
+    fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", output)), default=0) + 1)  # output may hold ```
     return "\n".join([
         f"Kitty Conductor: you handed {wp} on, but the project's check failed ({how}), so no reviewer has seen it.",
         f"The conductor ran `{command}` in your workspace ({run.workspace}). The end of its output:", "",
-        "```", run.summary or "(no output)", "```", "",
+        fence, output, fence, "",
         "Fix the cause in this workspace, run the check yourself if you can, and commit your fix. "
         f"{wp} stays {lane}: don't move it and don't hand it on again. When your turn ends the conductor runs "
         "the check again and, once it passes, starts the review. If you can't fix it (the check itself is "
@@ -288,6 +290,15 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             if run and run.role == "review":
                 actions.append(Action("flag", w.wp_id, reason="review run ended but the WP is still for_review"))
                 continue
+            if run and run.kind == "check_fix" and run.status == "killed":
+                # A human stopped the fix session: don't re-run the check and resume the agent behind their back.
+                actions.append(Action("flag", w.wp_id, reason=f"run #{run.id} was stopped ({run.error or 'killed'})"))
+                continue
+            if run and run.kind == "check_fix" and run.hit_limit and run.agent in limited:
+                # The usage limit cut the fix off: re-checking now would only fail again and use up the
+                # failure budget; wait for quota, then the check runs again.
+                actions.append(Action("hold", w.wp_id, run.agent))
+                continue
             if check_limit is not None and not (run and run.is_check and run.status == "succeeded"):
                 # The test gate: no reviewer starts until the project's check command passed on this hand-off.
                 if not (run and run.is_check and run.status in ("failed", "killed")):
@@ -357,6 +368,9 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             else:
                 if run is not None and run.kind == "chat":
                     actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+                elif run is not None and run.is_check:  # blocked after failed checks, not by an agent
+                    actions.append(Action("flag", w.wp_id, reason=f"{w.wp_id} is blocked after check run {run.id} "
+                                                                   f"({run.status}): Unblock to hand it back"))
                 elif run is not None:  # our agent gave up and moved it to blocked
                     actions.append(Action("flag", w.wp_id, reason=f"{run.agent} moved {w.wp_id} to blocked: "
                                                                    f"{_one_line(run.summary, 300) or 'no reason given'}"))
@@ -1248,7 +1262,8 @@ class Scheduler:
             self.state.log(f"message not delivered: {err}", level="warn", project=project, mission=mission, wp=wp)
 
         runs_list = self.state.runs(project=project, mission=mission, wp=wp, limit=50)
-        parent = next((r for r in runs_list if r.workspace), None)
+        # A check run (the test gate) has a workspace but no agent session: talk to the agent before it.
+        parent = next((r for r in runs_list if r.workspace and not r.is_check), None)
         if not parent:
             return fail("no agent session for this WP yet: dispatch an agent first")
         target = parent
@@ -1445,6 +1460,11 @@ class Scheduler:
             ok = self._launch(run_id, launch)
             self.state.log(f"check → `{cmd}` (run #{run_id})" if ok else f"check `{cmd}` failed to start",
                            level="info" if ok else "error", project=project, mission=mission, wp=wp)
+            if not ok:
+                # The conductor's problem, not the implementer's: lost (counts neither way), and the human sees it.
+                err = (self.state.run(run_id).error or "")[:300]
+                self.state.update_run(run_id, status="lost")
+                self.flag(project, mission, wp, f"the check could not start (run {run_id}): {err}")
             return run_id
         finally:
             self.dispatching.discard(key)

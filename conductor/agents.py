@@ -604,6 +604,8 @@ def parse_session_id(log_path: Path) -> str | None:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(ev, dict):
+            continue
         if ev.get("event") == "init" and ev.get("conversation_id"):
             return str(ev["conversation_id"])
         if ev.get("event") == "result" and (ev.get("result") or {}).get("conversation_id"):
@@ -776,6 +778,8 @@ class StreamRenderer:
             ev = json.loads(line)
         except json.JSONDecodeError:
             return [{"kind": "raw", "text": line.rstrip()}] if line.strip() else []
+        if not isinstance(ev, dict):  # a plain command's output (a check run) can print `42` or `true`
+            return [{"kind": "raw", "text": line.rstrip()}]
         if ev.get("type") in CODEX_EVENT_TYPES:
             return _render_codex_event(ev)
         if "type" in ev:
@@ -843,6 +847,8 @@ def render_event(line: str) -> dict | None:
         ev = json.loads(line)
     except json.JSONDecodeError:
         return {"kind": "raw", "text": line.rstrip()} if line.strip() else None
+    if not isinstance(ev, dict):  # a plain command's output (a check run) can print `42` or `true`
+        return {"kind": "raw", "text": line.rstrip()}
     if ev.get("type") in CODEX_EVENT_TYPES:
         items = _render_codex_event(ev)
         return None if not items else items[0] if len(items) == 1 else {"kind": "multi", "items": items}

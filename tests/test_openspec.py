@@ -544,6 +544,13 @@ def test_check_gate_runs_in_the_change_worktree_and_retry_runs_it_again(tmp_path
     assert "blocks after 2 failed checks in a row" in client.get("/settings").text
     page = client.get(f"/runs/{third.id}").text
     assert "WP01 check by kitty-conductor" in page and "Command" in page
+    # Retry on a check only runs it on a for_review WP (a blocked one is handed back with Unblock)
+    fw.block(repo, "add-mul", "WP01", "kitty-conductor", "too many failed checks")
+    sched.invalidate(p, "add-mul")
+    st.set_flag(p, "add-mul", "WP01", "needs_human", "moved to blocked: the check failed")
+    r = client.post("/api/retry", data={"project": p, "mission": "add-mul", "wp": "WP01"})
+    assert r.status_code == 400 and "Unblock" in r.json()["error"] and "WP01" in st.flags(p, "add-mul")
+    assert st.latest_run(p, "add-mul", "WP01").id == third.id
     board = client.get(f"/p/board/{p}/add-mul").text
     assert f"#{third.id}</a>\n            check · kitty-conductor" in board
     assert client.get(f"/m/{p}/add-mul/wp/WP01").status_code == 200

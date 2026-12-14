@@ -504,8 +504,9 @@ projects:
 - **Limit.** After `max_check_failures` failures in a row the WP is moved to `blocked` and flagged for you.
   **Unblock** starts a fresh implementer session with a fresh check budget. A passed check, a review, or a reply
   to your message also starts a new count.
-- **You stay in charge.** **Stop** on a running check flags the WP instead of counting a failure, and **Retry**
-  runs the check again. The **Review** button on a `for_review` card still starts a review straight away.
+- **You stay in charge.** **Stop** on a running check (or on the implementer's fix session) flags the WP instead
+  of counting a failure, and **Retry** runs the check again while the WP is `for_review`. A fix session the
+  usage limit cuts off waits for quota instead of spending a failed check. The **Review** button on a `for_review` card still starts a review straight away.
 - `/settings` lists each project's check command and limits; change them in `conductor.yaml` (the server reads
   them at start).
 

@@ -99,6 +99,12 @@ def test_failed_check_without_an_implementer_or_stopped_by_you_is_flagged(cfg):
 
 def test_the_fix_run_is_checked_again(cfg):
     assert gate({"WP01": run(id=3, kind="check_fix")}, fails={"WP01": 1}, cfg=cfg) == [("check", "WP01", None, None)]
+    # a fix session you stopped is flagged, not re-checked and resumed behind your back
+    assert gate({"WP01": run(id=3, kind="check_fix", status="killed")}, fails={"WP01": 1}, cfg=cfg) == \
+        [("flag", "WP01", None, None)]
+    # a fix the usage limit cut off waits for quota instead of spending a failed check
+    cut = run(id=3, kind="check_fix", status="failed", error="usage_limit_reached")
+    assert gate({"WP01": cut}, fails={"WP01": 1}, limited={"strata"}, cfg=cfg) == [("hold", "WP01", "strata", None)]
 
 
 def test_check_failures_count_the_current_series_only():
@@ -281,3 +287,36 @@ def test_without_a_check_command_nothing_changes(tmp_path, cfg):
     asyncio.run(sch.build_step(tmp_path.name, "m"))
     assert reviews == [("WP01", "claude")]
     assert not any(r.is_check for r in st.runs())
+
+
+def test_check_output_that_parses_as_json_stays_plain_text():
+    from conductor.agents import StreamRenderer, render_event
+    assert render_event("42") == {"kind": "raw", "text": "42"}
+    assert StreamRenderer().feed("true") == [{"kind": "raw", "text": "true"}]
+    assert StreamRenderer().feed('"ok"') == [{"kind": "raw", "text": '"ok"'}]
+
+
+def test_a_message_goes_to_the_agent_not_the_check_run(tmp_path, cfg):
+    cfg.data_dir = tmp_path / "data"
+    st = State(tmp_path / "db")
+    sch = Scheduler(cfg, tmp_path / "c.yaml", st, Kitty(), Runner(st, cfg.data_dir))
+    sch.health = {"strata": Health(True, "ok"), "claude": Health(True, "ok")}
+    impl = st.add_run(project="p", mission="m", wp="WP01", role="implement", agent="strata",
+                      session_id="sess-1", workspace=str(tmp_path))
+    st.update_run(impl, status="succeeded")
+    chk = st.add_run(project="p", mission="m", wp="WP01", role=CHECK, kind=CHECK, agent="kitty-conductor",
+                     workspace=str(tmp_path), meta={"command": "false"})
+    st.update_run(chk, status="failed", error="exit 1")
+
+    async def fake_snapshot(p, m):
+        return Snapshot(p, m, [WPInfo("WP01", "for_review", [])], {}, 0.0)
+    sch.snapshot = fake_snapshot
+    sch.project_path = lambda p: tmp_path
+    launched = []
+    sch._launch = lambda run_id, ln: launched.append(ln) or True
+    sch.kitty.add_history = lambda *a: None
+    st.add_message("p", "m", "WP01", "why does the check fail?")
+    asyncio.run(sch.deliver_messages())
+    chat = st.latest_run("p", "m", "WP01")
+    assert chat.kind == "chat" and chat.parent_id == impl and chat.session_id == "sess-1"
+    assert st.messages(wp="WP01")[0]["status"] == "sent"
