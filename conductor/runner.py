@@ -12,6 +12,7 @@ from pathlib import Path
 from .agents import USAGE_LIMIT, Launch, parse_result
 from .state import State
 
+CODEX_TOOL_ITEMS = {"command_execution", "file_change", "mcp_tool_call", "web_search"}
 EMPTY_OUTPUT = ("agent ended with an empty turn: exit 0 but no final message and no tool call "
                 "(the model ended its turn after thinking; nudge to retry)")
 
@@ -100,7 +101,7 @@ class Runner:
             fh.seek(max(0, size - 512_000))
             tail = fh.read().decode("utf-8", "replace")
         for line in reversed(tail.splitlines()):
-            if '"tool_use"' not in line:
+            if '"tool_use"' not in line and "item.completed" not in line:
                 continue
             try:
                 ev = json.loads(line)
@@ -108,6 +109,8 @@ class Runner:
                 continue
             if ev.get("type") == "assistant":
                 return None
+            if ev.get("type") == "item.completed" and (ev.get("item") or {}).get("type") in CODEX_TOOL_ITEMS:
+                return None  # Codex ran a command or changed a file
         return EMPTY_OUTPUT
 
     def _finish(self, run_id: int, code: int | None, status: str, error: str | None = None) -> None:

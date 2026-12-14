@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a275eb-c2e4-7512-8e44-d70198c09411"}
+{"type":"turn.started"}
+{"type":"error","message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 15th, 2026 2:00 AM."}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 15th, 2026 2:00 AM."}}

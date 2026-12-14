@@ -951,8 +951,11 @@ class OpenSpecFramework:
     def agy_review_write(self, sb) -> list[str]:
         return [f"write_file({d})" for d in getattr(sb, "writable", [])]
 
-    def expand_slash_command(self, prompt: str, cwd: Path) -> str:
-        """Expand `/openspec-<skill> args` from the skill's SKILL.md for agents without slash commands (agy).
+    def codex_review_write(self, sb) -> list[Path]:
+        return list(getattr(sb, "writable", []))
+
+    def expand_slash_command(self, prompt: str, cwd: Path, agent: str | None = None) -> str:
+        """Expand `/openspec-<skill> args` from the skill's SKILL.md for agents without slash commands (agy, codex exec).
         `openspec init` writes skills to .agents/skills/ (and links .claude/skills/, ~/.claude/skills/)."""
         if not prompt.startswith("/openspec-"):
             return prompt
