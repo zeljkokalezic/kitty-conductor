@@ -57,7 +57,7 @@ stateDiagram-v2
     for_review --> for_review: check_command fails · implementer fixes
     for_review --> in_review: agent action review (after the check passes)
     in_review --> approved: reviewer approves
-    in_review --> planned: review-feedback-N.md (fix-mode prompt)
+    in_review --> planned: review-feedback-N.md (fix-mode prompt) · escalated to a stronger agent after N
     in_progress --> blocked: stuck run · max review cycles
     for_review --> blocked: stuck run · max review cycles · max check failures
     blocked --> in_progress: you unblock or message the agent
@@ -77,6 +77,9 @@ stateDiagram-v2
 - **Test gate before review.** Set a project's `check_command` (for example `npm run check`) and the conductor
   runs it in the worktree after each hand-off. A failure goes straight back to the implementer with the output,
   so no reviewer spends a session on a build that doesn't pass.
+- **Escalation after rejections.** When a local-model implementer's work package keeps coming back from review,
+  a stronger agent (for example `claude`) takes it over instead of the WP waiting blocked for you. Off unless
+  configured.
 - **Safety rails.** Review-cycle budgets, stalled-agent nudges, usage-limit awareness for local model servers
   with automatic handoff to a fallback agent, one dispatch at a time per WP and per worktree.
 - **More than Claude.** First-class support for the Google Antigravity CLI (`agy`) and OpenAI's Codex CLI
@@ -362,6 +365,48 @@ proper reviewer. Still, prefer a **smarter agent for review** — self-review is
 quality guarantee: route `routing.review` to your strongest agent, and point its fallback chain at
 someone else where you can.
 
+## Escalation after review rejections
+Most rejections of a local model's work are capability limits, not spec problems. Give the implementer an
+`escalation` and, after `after` rejections of a work package, the escalation agent takes the WP over instead of
+the implementer reworking it until `max_review_cycles` blocks it. It works the same for spec-kitty and OpenSpec
+projects; without an `escalation` nothing changes.
+
+```yaml
+agents:
+  claude-strata:
+    binary: claude-strata
+    escalation:
+      to: claude              # who takes over
+      after: 2                # review rejections first (default 2; must be below limits.max_review_cycles)
+      reviewer: antigravity   # who reviews the escalated WP when `to` is also the reviewer (optional)
+      when_limited: block     # `to` out of quota with no fallback: block the WP (default) or wait
+
+projects:
+  - path: /path/to/project
+    escalation: {to: codex, after: 1}   # this project's own; `escalation: false` turns it off here
+```
+
+- **Which escalation.** The routed implementer's (`routing.implement`), unless the project sets its own.
+- **What counts.** Review rejections only (spec-kitty's review cycles, OpenSpec's `wp reject`), minus any an
+  **Unblock** forgave. Failed checks of the test gate never count: they don't reach a reviewer.
+- **The hand-over.** A fresh session of the escalation agent gets the framework's rework prompt (spec-kitty's
+  fix mode, OpenSpec's rework section) plus a note that the WP was escalated, why, and the files of every
+  earlier review cycle. It shows as an `escalate` run on the WP and in its Activity Log. Further rejections are
+  reworked by the same agent (if `to`'s fallback took over while `to` was out of quota, `to` itself takes over
+  once its quota is back, with the same note); `max_review_cycles` still blocks the WP for you, so with `after: 2` and
+  `max_review_cycles: 3` the stronger agent gets one round (raise `max_review_cycles` for more).
+- **Who reviews.** A WP is never reviewed by the agent that implemented it while someone else can: when `to` is
+  the reviewer, the review goes to `reviewer`, else to the first available agent in the reviewer's fallback
+  chain, and waits while that one is busy, unhealthy or out of quota. Config load refuses an escalation to the
+  reviewer with neither.
+- **Usage limits.** It costs the escalation agent's quota. When that agent is out of quota, its `fallback` takes
+  over if there is one (never the implementer it replaces); otherwise the WP is blocked for you
+  (`when_limited: block`, today's behaviour at the limit) or waits for the quota (`when_limited: wait`). An
+  escalated run the limit cuts off mid-turn is handed to a fallback or held, never back to the implementer.
+- **Unblock** forgives the rejections, so the routed implementer gets the next round again, and escalation
+  follows after `after` new rejections.
+- `/settings` shows each project's escalation; change it in `conductor.yaml`.
+
 ## The pipeline
 ```
 Specify → Plan → Tasks → Analyze → Build (WP loop) → Accept → Merge → Mission review → Retro
@@ -533,7 +578,8 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
 
 ## Safety rails
 - **Review cycles.** After `max_review_cycles` rejections, the WP is moved to `blocked` and flagged
-  for you. Unblocking it gives it a fresh budget.
+  for you. Unblocking it gives it a fresh budget. With an `escalation`, a stronger agent takes the WP over
+  first (see [Escalation after review rejections](#escalation-after-review-rejections)).
 - **Check failures.** With a `check_command`, a WP whose check fails `max_check_failures` times in a row is
   moved to `blocked` the same way (see [Test gate before review](#test-gate-before-review)).
 - **Stalled agents.** If a run ends with the WP still in the lane it started in, the agent's own

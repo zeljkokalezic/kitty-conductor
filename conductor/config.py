@@ -11,6 +11,17 @@ from pydantic import BaseModel, Field, model_validator
 ROLES = ("implement", "review")
 
 
+class Escalation(BaseModel):
+    """A stronger agent takes over a work package's implementation after repeated review rejections, instead
+    of the WP going on to `blocked`. Review rejections only: failed checks of the test gate don't count."""
+    to: str                                  # the agent that takes over (for example claude)
+    after: int = Field(default=2, ge=1)      # review rejections before it takes over (< limits.max_review_cycles)
+    # Who reviews an escalated WP when `to` is also the reviewer (default: the reviewer's fallback chain).
+    reviewer: str | None = None
+    # `to` is out of quota and has no fallback: block the WP for you (block) or wait for the quota (wait).
+    when_limited: Literal["block", "wait"] = "block"
+
+
 class AgentCfg(BaseModel):
     binary: str
     adapter: Literal["claude", "agy", "codex"] | None = None  # inferred from binary name when omitted
@@ -19,6 +30,7 @@ class AgentCfg(BaseModel):
     max_parallel: int = 1
     model: str | None = None             # optional --model passed to the agent CLI
     fallback: str | None = None          # another configured agent to use while this agent is at its usage limit
+    escalation: Escalation | None = None  # as the implementer: hand rejected WPs to a stronger agent
     extra_args: list[str] = Field(default_factory=list)
 
     @property
@@ -109,6 +121,8 @@ class ProjectCfg(BaseModel):
     check_command: str | None = None
     check_timeout_min: int = Field(default=20, ge=1)        # a check still running after this counts as failed
     max_check_failures: int = Field(default=3, ge=1)        # failed checks in a row before the WP is blocked
+    # Escalation for this project instead of the implementer agent's own (`false`: none here).
+    escalation: Escalation | Literal[False] | None = None
 
     @model_validator(mode="after")
     def _blank_check(self) -> "ProjectCfg":
@@ -165,7 +179,51 @@ class Config(BaseModel):
                     cur = self.agents[cur].fallback
         for p in self.projects:
             p.framework = detect_framework(p.path, p.framework)
+        for name, acfg in self.agents.items():
+            if acfg.escalation is not None:
+                self._check_escalation(f"agents.{name}.escalation", acfg.escalation, name,
+                                       applies=name == self.routing.implement)
+        for p in self.projects:
+            if p.escalation:
+                self._check_escalation(f"projects[{p.name}].escalation", p.escalation, self.routing.implement)
         return self
+
+    def _check_escalation(self, where: str, esc: Escalation, implementer: str, applies: bool = True) -> None:
+        for field in ("to", "reviewer"):
+            name = getattr(esc, field)
+            if name is not None and name not in self.agents:
+                raise ValueError(f"{where}.{field} = {name!r} is not a configured agent")
+        if esc.to == implementer:
+            raise ValueError(f"{where}.to = {esc.to!r} is the implementer itself")
+        if esc.reviewer is not None and esc.reviewer == esc.to:
+            raise ValueError(f"{where}.reviewer must be another agent than {where}.to")
+        if not applies:  # an agent's escalation counts only while it is the routed implementer
+            return
+        if esc.after >= self.limits.max_review_cycles:
+            raise ValueError(f"{where}.after = {esc.after} must be below limits.max_review_cycles "
+                             f"({self.limits.max_review_cycles}), or the WP is blocked before it escalates")
+        if esc.to == self.routing.review and not self.review_alternatives(esc.to, esc):
+            raise ValueError(f"{where}.to = {esc.to!r} is also the reviewer: set {where}.reviewer, or a fallback "
+                             f"on {esc.to!r}, so escalated work is reviewed by another agent")
+
+    def escalation_for(self, project: str) -> Escalation | None:
+        """The escalation that applies to a project's WPs: the project's own, else the routed implementer's."""
+        p = next((p for p in self.projects if p.name == project), None)
+        if p is not None and p.escalation is not None:
+            return p.escalation or None
+        return self.agents[self.routing.implement].escalation
+
+    def review_alternatives(self, implementer: str, esc: Escalation | None = None) -> list[str]:
+        """Agents that can review instead of the routed reviewer when it is the WP's own implementer:
+        the escalation's reviewer, then the reviewer's fallback chain, in that order."""
+        names = [esc.reviewer] if esc is not None and esc.reviewer else []
+        seen = {self.routing.review}
+        cur = self.agents[self.routing.review].fallback
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            names.append(cur)
+            cur = self.agents[cur].fallback
+        return [n for n in dict.fromkeys(names) if n != implementer]
 
     def frameworks_in_use(self) -> set[str]:
         return {p.framework or "spec-kitty" for p in self.projects}

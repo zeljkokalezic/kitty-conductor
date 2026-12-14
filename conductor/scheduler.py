@@ -130,7 +130,8 @@ class Snapshot:
 
 @dataclass
 class Action:
-    # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold | handoff | resume
+    # implement | rework | escalate (rework by the escalation agent) | review | submit | verdict | nudge | block
+    # | flag | complete | hold | handoff | resume
     # | check (run the project's check command) | check_fix (send a failed check back to the implementer)
     kind: str
     wp: str | None = None
@@ -181,6 +182,18 @@ def check_fix_prompt(wp: str, command: str, run: Run, lane: str = "for_review") 
         "broken, or the cause is outside this work package), say so in your final message and end your turn."])
 
 
+def escalation_note(wp: str, reason: str, reviews: list[Path] = ()) -> str:
+    """What the escalation agent is told on top of the framework's rework prompt (which has the latest review)."""
+    lines = [f"Kitty Conductor: {wp} was escalated to you ({reason}); another agent's attempts kept coming back "
+             "from review. Before you change anything, read the feedback of every earlier review cycle and what is "
+             "already committed in this workspace (`git log`, `git status`). Keep what is sound, fix everything "
+             "the reviewers asked for, and rework the approach where the earlier attempts went wrong. Then hand "
+             f"{wp} on for review as usual."]
+    if reviews:
+        lines += ["", "Earlier review cycles, oldest first:", *[f"- {f}" for f in reviews]]
+    return "\n".join(lines)
+
+
 def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int], flags: dict[str, dict],
            cfg: Config, capacity: dict[str, int], healthy: dict[str, bool], busy_lanes: set[str],
            limited: set[str] = frozenset(), fallbacks: dict[str, str] | None = None,
@@ -195,7 +208,11 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
     `limited` holds the agents that are out of plan quota right now. When a limited agent has an available
     fallback (`cfg.resolve_fallback` or `fallbacks`), new work routes to the fallback and limit-ended runs
     are handed off (`Action "handoff"`). Otherwise a run that ended without a verdict or hand-off is *held*
-    (`Action "hold"`) until quota returns. A killed run is never held or handed off — a human stopped it."""
+    (`Action "hold"`) until quota returns. A killed run is never held or handed off — a human stopped it.
+
+    With an escalation (`cfg.escalation_for`), a WP rejected `after` times goes to the escalation agent
+    (`Action "escalate"`, then plain `rework` rounds for it) instead of the routed implementer, until
+    `max_review_cycles` blocks it as before. Its review then goes to someone other than its implementer."""
     if snap.complete:
         return [Action("complete", reason="all work packages approved")]
     actions: list[Action] = []
@@ -207,9 +224,45 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         if agent in limited:
             fb = (fallbacks.get(agent) if fallbacks is not None
                   else cfg.resolve_fallback(agent, limited, healthy, set(avoid)))
+            if fb in avoid:  # the precomputed fallback is one to avoid: look further down the chain
+                fb = cfg.resolve_fallback(agent, limited, healthy, set(avoid))
             if fb and fb not in avoid and healthy.get(fb, False):
                 return fb, True
         return agent, False
+
+    esc = cfg.escalation_for(snap.project)
+
+    def implementer(w: WPInfo, impl: str | None, kind: str) -> tuple[str | None, str, str]:
+        """Who implements the WP's next round: (agent, kind, reason); no agent means block it (reason).
+        After `esc.after` review rejections (not counting ones an Unblock forgave) the escalation agent
+        takes over from the routed implementer; failed checks never count, they don't reach a reviewer."""
+        rejections = w.cycles - w.forgiven
+        if esc is None or rejections < esc.after:
+            return pick(cfg.routing.implement)[0], kind, ""
+        agent, _ = pick(esc.to, avoid=(cfg.routing.implement,))  # its fallback, but never back to the one it replaces
+        if agent in limited and esc.when_limited == "block":
+            return None, kind, f"{rejections} review rejections and {esc.to} (escalation) is at its usage limit"
+        prev = impl or cfg.routing.implement
+        if prev == agent:
+            return agent, "rework", ""  # already escalated: another round for the same agent
+        return agent, "escalate", f"{rejections} review rejections while {prev} implemented it"
+
+    def escalated(w: WPInfo) -> bool:
+        return esc is not None and w.cycles - w.forgiven >= esc.after
+
+    def other_reviewer(impl: str, strict: bool) -> str | None:
+        """Someone other than the WP's own implementer to review it (escalation.reviewer, then the reviewer's
+        fallbacks): the first available, else the first one's own available fallback, else (`strict`: an
+        escalated WP) the first, which then waits like any busy agent. Not strict, only an available one is
+        returned (None otherwise), so a fallback's self-review still goes ahead as before instead of waiting."""
+        names = cfg.review_alternatives(impl, esc)
+        ready = next((n for n in names if n not in limited and healthy.get(n, False)), None)
+        if ready is not None or not names:
+            return ready
+        fb, is_fb = pick(names[0], avoid=(impl,))
+        if is_fb:
+            return fb
+        return names[0] if strict else None
 
     for w in sorted(snap.wps, key=lambda w: w.wp_id):
         run = latest.get(w.wp_id)
@@ -223,7 +276,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
         impl_agent = (implementers or {}).get(w.wp_id)
         if cut_chat and w.lane in ("claimed", "in_progress", "in_review", "blocked"):
             if run.agent in limited:
-                avoid = (impl_agent,) if w.lane == "in_review" and impl_agent else ()
+                avoid = ((impl_agent,) if w.lane == "in_review" and impl_agent
+                         else (cfg.routing.implement,) if escalated(w) else ())
                 fb, is_fb = pick(run.agent, avoid=avoid)
                 if is_fb:
                     if cap.get(fb, 0) > 0:
@@ -246,7 +300,7 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             if cut_chat:
                 # a chat the limit cut off mid-answer: retry or hand off before implementing past it
                 if run.agent in limited:
-                    fb, is_fb = pick(run.agent)
+                    fb, is_fb = pick(run.agent, avoid=(cfg.routing.implement,) if escalated(w) else ())
                     if is_fb:
                         kind, agent = "handoff", fb
                     else:
@@ -256,8 +310,10 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                     kind, agent = "resume", run.agent
             else:
                 # A rejected WP comes back as planned; spec-kitty then gives the implementer its fix-mode prompt.
-                kind = "rework" if w.cycles else "implement"
-                agent, _ = pick(cfg.routing.implement)
+                agent, kind, why = implementer(w, impl_agent, "rework" if w.cycles else "implement")
+                if agent is None:
+                    actions.append(Action("block", w.wp_id, reason=why))
+                    continue
         elif w.lane in ("claimed", "in_progress"):
             if run is None:
                 continue  # claimed outside the conductor: leave it alone (dashboard offers Adopt)
@@ -265,8 +321,10 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 if over:
                     actions.append(Action("block", w.wp_id, reason=f"{w.cycles} review rejections (limit {limit})"))
                     continue
-                kind = "rework"
-                agent, _ = pick(cfg.routing.implement)
+                agent, kind, why = implementer(w, impl_agent, "rework")
+                if agent is None:
+                    actions.append(Action("block", w.wp_id, reason=why))
+                    continue
             elif cut_chat:
                 kind, agent = "resume", run.agent
             elif run.kind == "chat":
@@ -274,7 +332,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 continue
             else:
                 if run.status != "killed" and run.agent in limited:
-                    fb, is_fb = pick(run.agent)
+                    # An escalated WP cut off mid-run never falls back to the implementer it was taken from.
+                    fb, is_fb = pick(run.agent, avoid=(cfg.routing.implement,) if escalated(w) else ())
                     if is_fb:
                         kind, agent = "handoff", fb
                     else:
@@ -324,6 +383,12 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
                 avoid = (run.agent,) if run and run.role == "implement" else (impl_agent,) if impl_agent else ()
                 kind = "review"
                 agent, _ = pick(cfg.routing.review, avoid=avoid)
+                if agent in avoid and agent not in limited:
+                    # The reviewer implemented this WP itself (an escalation to the reviewer, or a fallback):
+                    # someone else reviews it. An escalated WP waits for that agent (config validation makes
+                    # sure there is one); any other WP keeps its self-review, as before, when no one else is
+                    # available right now.
+                    agent = other_reviewer(agent, escalated(w)) or agent
                 if agent in limited and avoid:
                     # Quota exception: the routed reviewer is out of quota and its only available fallback
                     # is the implementer. Let it review its own WP now rather than hold the mission until
@@ -396,6 +461,8 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             reason = f"{run.agent} hit its usage limit; handing off to {agent}"
         elif run and kind == "check_fix":
             reason = f"the check failed (run {run.id}): sending its output back to {agent}"
+        elif kind == "escalate":
+            reason = why
         actions.append(Action(kind, w.wp_id, agent, reason=reason,
                               run_id=run.id if run and kind in ("nudge", "resume", "handoff", "check_fix") else None))
     return actions
@@ -1184,6 +1251,8 @@ class Scheduler:
             await self.implement(project, mission, act.wp, act.agent)
         elif act.kind == "rework":
             await self.implement(project, mission, act.wp, act.agent, kind="rework")
+        elif act.kind == "escalate":
+            await self.escalate(project, mission, act.wp, act.agent, act.reason)
         elif act.kind == "review":
             await self.review(project, mission, act.wp, act.agent)
         elif act.kind == "submit":
@@ -1642,6 +1711,17 @@ class Scheduler:
 
     async def implement(self, project: str, mission: str, wp: str, agent: str, kind: str = "primary") -> int | None:
         return await self._dispatch(project, mission, wp, "implement", agent, kind)
+
+    async def escalate(self, project: str, mission: str, wp: str, agent: str, reason: str) -> int | None:
+        """Hand a repeatedly rejected WP to the escalation agent: a fresh session, spec-kitty's fix-mode prompt
+        (OpenSpec's rework prompt) with every earlier review, and a note on why it has the WP now."""
+        note = escalation_note(wp, reason, self.prior_reviews(project, mission, wp))
+        rid = await self._dispatch(project, mission, wp, "implement", agent, "escalate", note)
+        if rid is not None:
+            self.state.log(f"escalated to {agent} (run #{rid}): {reason}", project=project, mission=mission, wp=wp)
+            await self.history(project, mission, wp, ACTOR, f"Kitty Conductor: {reason}; escalated {wp} to "
+                                                            f"{agent} (run #{rid}).")
+        return rid
 
     async def adopt(self, project: str, mission: str, wp: str, agent: str) -> int | None:
         """Take over a WP claimed outside the conductor, in its existing workspace."""
