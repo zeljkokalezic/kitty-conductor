@@ -12,6 +12,11 @@ that ended without handing the WP on, and flags or blocks what needs a human. It
 A project can also be an OpenSpec project: everything framework-specific is behind `self.fw(project)`
 (conductor/frameworks/). OpenSpec work packages run the same loop, with lanes the conductor keeps itself and
 agents handing them on through `kitty-conductor wp submit|approve|reject|block` (see `wp_command`).
+
+A project with a `check_command` has a test gate between the two (both frameworks): a for_review WP first gets
+a check run (the command in its worktree, no agent), and only a passing check starts the review. A failing one
+goes back to the implementer's own session with the output while the WP stays for_review; after
+`max_check_failures` failures in a row the WP is blocked for the human.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from pathlib import Path
 
 from . import health, usage
 from . import pipeline as pl
-from .agents import SERVICE_BIN, Sandbox, adapter_for, parse_session_id
+from .agents import SERVICE_BIN, Launch, Sandbox, adapter_for, parse_session_id
 from .config import Config
 from .frameworks import FrameworkError
 from .frameworks.openspec import OpenSpecFramework
@@ -35,7 +40,7 @@ from .frameworks.spec_kitty import SpecKittyFramework
 from .kitty import Kitty, KittyError
 from .runner import Runner
 from .services import Services
-from .state import Run, State
+from .state import CHECK, Run, State
 
 log = logging.getLogger("conductor")
 
@@ -126,6 +131,7 @@ class Snapshot:
 @dataclass
 class Action:
     # implement | rework | review | submit | verdict | nudge | block | flag | complete | hold | handoff | resume
+    # | check (run the project's check command) | check_fix (send a failed check back to the implementer)
     kind: str
     wp: str | None = None
     agent: str | None = None
@@ -145,11 +151,46 @@ def _ended_run_action(w: WPInfo, run: Run, nudges: int, max_nudges: int) -> Acti
     return Action("flag", w.wp_id, reason=f"{run.agent} ended {nudges + 1}x without recording a review verdict")
 
 
+def check_failures(runs: list[Run]) -> int:
+    """Failed checks in a row for one WP (`runs` newest first). The implementer's fix sessions in between don't
+    break the series; any other run does (a review, the rework after an Unblock, a reply to your message). A
+    passed check ends it; a stopped or lost check counts neither way."""
+    n = 0
+    for r in runs:
+        if r.is_check:
+            if r.status == "succeeded":
+                break
+            n += r.status == "failed"
+        elif r.kind != "check_fix":
+            break
+    return n
+
+
+def check_fix_prompt(wp: str, command: str, run: Run, lane: str = "for_review") -> str:
+    """What the implementer's own session is told when the check gate fails on its hand-off."""
+    how = run.error or (f"exit {run.exit_code}" if run.exit_code is not None else "failed")
+    output = run.summary or "(no output)"
+    fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", output)), default=0) + 1)  # output may hold ```
+    return "\n".join([
+        f"Kitty Conductor: you handed {wp} on, but the project's check failed ({how}), so no reviewer has seen it.",
+        f"The conductor ran `{command}` in your workspace ({run.workspace}). The end of its output:", "",
+        fence, output, fence, "",
+        "Fix the cause in this workspace, run the check yourself if you can, and commit your fix. "
+        f"{wp} stays {lane}: don't move it and don't hand it on again. When your turn ends the conductor runs "
+        "the check again and, once it passes, starts the review. If you can't fix it (the check itself is "
+        "broken, or the cause is outside this work package), say so in your final message and end your turn."])
+
+
 def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int], flags: dict[str, dict],
            cfg: Config, capacity: dict[str, int], healthy: dict[str, bool], busy_lanes: set[str],
            limited: set[str] = frozenset(), fallbacks: dict[str, str] | None = None,
-           implementers: dict[str, str] | None = None) -> list[Action]:
+           implementers: dict[str, str] | None = None, check_limit: int | None = None,
+           check_failures: dict[str, int] | None = None) -> list[Action]:
     """Pure decision table for one mission. No I/O, so it is unit-tested directly.
+
+    `check_limit` turns the test gate on (the project has a `check_command`): a for_review WP gets a
+    `check` before any review, a failed check goes back to the implementer's own session (`check_fix`, the
+    WP stays for_review), and `check_limit` failures in a row (`check_failures`) block the WP.
 
     `limited` holds the agents that are out of plan quota right now. When a limited agent has an available
     fallback (`cfg.resolve_fallback` or `fallbacks`), new work routes to the fallback and limit-ended runs
@@ -249,18 +290,49 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             if run and run.role == "review":
                 actions.append(Action("flag", w.wp_id, reason="review run ended but the WP is still for_review"))
                 continue
-            avoid = (run.agent,) if run and run.role == "implement" else (impl_agent,) if impl_agent else ()
-            kind = "review"
-            agent, _ = pick(cfg.routing.review, avoid=avoid)
-            if agent in limited and avoid:
-                # Quota exception: the routed reviewer is out of quota and its only available fallback
-                # is the implementer. Let it review its own WP now rather than hold the mission until
-                # the limit clears — a self-review beats a stalled build (route review to a smarter
-                # agent when you can; this is a stall-breaker, not a quality guarantee).
-                fb = (fallbacks.get(cfg.routing.review) if fallbacks is not None
-                      else cfg.resolve_fallback(cfg.routing.review, limited, healthy))
-                if fb and fb in avoid and healthy.get(fb, False):
-                    agent = fb
+            if run and run.kind == "check_fix" and run.status == "killed":
+                # A human stopped the fix session: don't re-run the check and resume the agent behind their back.
+                actions.append(Action("flag", w.wp_id, reason=f"run #{run.id} was stopped ({run.error or 'killed'})"))
+                continue
+            if run and run.kind == "check_fix" and run.hit_limit and run.agent in limited:
+                # The usage limit cut the fix off: re-checking now would only fail again and use up the
+                # failure budget; wait for quota, then the check runs again.
+                actions.append(Action("hold", w.wp_id, run.agent))
+                continue
+            if check_limit is not None and not (run and run.is_check and run.status == "succeeded"):
+                # The test gate: no reviewer starts until the project's check command passed on this hand-off.
+                if not (run and run.is_check and run.status in ("failed", "killed")):
+                    if w.lane_id:  # the check runs in the worktree: nothing else may run there meanwhile
+                        busy.add(w.lane_id)
+                    actions.append(Action("check", w.wp_id))  # first check, or one lost to a restart
+                    continue
+                if run.status == "killed":
+                    actions.append(Action("flag", w.wp_id, reason=f"check run {run.id} was stopped "
+                                                                   f"({run.error or 'killed'})"))
+                    continue
+                fails = (check_failures or {}).get(w.wp_id, 1)
+                if fails >= check_limit:
+                    actions.append(Action("block", w.wp_id, reason=f"the check failed {fails} times in a row "
+                                                                   f"(limit {check_limit})"))
+                    continue
+                if not impl_agent:
+                    actions.append(Action("flag", w.wp_id, reason=f"the check failed (run {run.id}) and there is "
+                                                                   "no implementer session to send it back to"))
+                    continue
+                kind, agent = "check_fix", impl_agent  # the output goes back to the implementer's own session
+            else:
+                avoid = (run.agent,) if run and run.role == "implement" else (impl_agent,) if impl_agent else ()
+                kind = "review"
+                agent, _ = pick(cfg.routing.review, avoid=avoid)
+                if agent in limited and avoid:
+                    # Quota exception: the routed reviewer is out of quota and its only available fallback
+                    # is the implementer. Let it review its own WP now rather than hold the mission until
+                    # the limit clears — a self-review beats a stalled build (route review to a smarter
+                    # agent when you can; this is a stall-breaker, not a quality guarantee).
+                    fb = (fallbacks.get(cfg.routing.review) if fallbacks is not None
+                          else cfg.resolve_fallback(cfg.routing.review, limited, healthy))
+                    if fb and fb in avoid and healthy.get(fb, False):
+                        agent = fb
         elif w.lane == "in_review":
             if run is None or run.role != "review":
                 continue  # someone else is reviewing
@@ -296,6 +368,9 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             else:
                 if run is not None and run.kind == "chat":
                     actions.append(Action("flag", w.wp_id, reason=CHAT_WAITING))
+                elif run is not None and run.is_check:  # blocked after failed checks, not by an agent
+                    actions.append(Action("flag", w.wp_id, reason=f"{w.wp_id} is blocked after check run {run.id} "
+                                                                   f"({run.status}): Unblock to hand it back"))
                 elif run is not None:  # our agent gave up and moved it to blocked
                     actions.append(Action("flag", w.wp_id, reason=f"{run.agent} moved {w.wp_id} to blocked: "
                                                                    f"{_one_line(run.summary, 300) or 'no reason given'}"))
@@ -319,8 +394,10 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
             reason = f"your session ended ({run.status}) but {w.wp_id} is still {w.lane}."
         elif run and kind == "handoff":
             reason = f"{run.agent} hit its usage limit; handing off to {agent}"
+        elif run and kind == "check_fix":
+            reason = f"the check failed (run {run.id}): sending its output back to {agent}"
         actions.append(Action(kind, w.wp_id, agent, reason=reason,
-                              run_id=run.id if run and kind in ("nudge", "resume", "handoff") else None))
+                              run_id=run.id if run and kind in ("nudge", "resume", "handoff", "check_fix") else None))
     return actions
 
 
@@ -389,6 +466,12 @@ class Scheduler:
     # ---- helpers -------------------------------------------------------------
     def project_path(self, project: str) -> Path:
         return self.cfg.project(project).path
+
+    def project_cfg(self, project: str):
+        try:
+            return self.cfg.project(project)
+        except KeyError:
+            return None
 
     def fw(self, project: str):
         """The project's spec framework backend (spec-kitty for a project the config doesn't list)."""
@@ -656,6 +739,17 @@ class Scheduler:
     async def _log_ended(self, r: Run) -> None:
         """Record where the run left the WP: the lane is the agent's real outcome."""
         fw = self.fw(r.project)
+        if r.is_check:  # the test gate: its exit code is the outcome; decide() acts on it next tick
+            cmd = r.info.get("command") or "the check"
+            what = ("passed" if r.status == "succeeded" else
+                    f"{r.status} ({r.error})" if r.error else r.status)
+            self.state.log(f"check run {r.id} `{cmd}` {what}", level="info" if r.status == "succeeded" else "warn",
+                           project=r.project, mission=r.mission, wp=r.wp)
+            if r.status in ("succeeded", "failed"):
+                await self.history(r.project, r.mission, r.wp, ACTOR,
+                                   f"Kitty Conductor check run #{r.id} (`{_one_line(cmd, 200)}`): {what}.")
+            self.invalidate(r.project, r.mission)
+            return
         if fw.is_phase(r.role):
             cost = f", ${r.cost_usd:.2f}" if r.cost_usd else ""
             what = "replied" if r.kind == "chat" else r.status
@@ -682,6 +776,8 @@ class Scheduler:
             what = {"for_review": "implementation handed to review", "approved": "review: approved",
                     "planned": "review: changes requested", "in_progress": "review: changes requested",
                     "blocked": "moved to blocked"}.get(lane, f"left the WP in {lane}")
+            if r.kind == "check_fix" and lane == "for_review":
+                what = "fix for the failed check done, the check runs again"
             await self.history(r.project, r.mission, r.wp, r.agent,
                                f"Kitty Conductor run #{r.id} ({r.kind} {r.role}): {what}. {_one_line(r.summary, 700)}")
         if lane in ("approved", "done", "canceled"):
@@ -856,8 +952,13 @@ class Scheduler:
                         if (impl := next((r for r in self.state.runs(project=project, mission=mission,
                                                                      wp=w.wp_id, limit=20)
                                           if r.role == "implement"), None)) is not None}
+        pcfg = self.project_cfg(project)
+        check_limit = pcfg.max_check_failures if pcfg and pcfg.check_command else None
+        fails = ({w.wp_id: check_failures(self.state.runs(project=project, mission=mission, wp=w.wp_id, limit=50))
+                  for w in snap.wps if w.lane == "for_review"} if check_limit else None)
         for act in decide(snap, latest, nudges, flags, self.cfg, capacity, healthy, busy,
-                          limited=self.limited, fallbacks=self._fallbacks(), implementers=implementers):
+                          limited=self.limited, fallbacks=self._fallbacks(), implementers=implementers,
+                          check_limit=check_limit, check_failures=fails):
             if act.kind == "hold":  # the agent is out of quota: resume it (and say why) once the limit clears
                 self._log_hold(project, mission, act.wp, act.agent)
             elif act.kind != "complete":  # the pipeline moves on to accept instead of stopping
@@ -1094,6 +1195,10 @@ class Scheduler:
         elif act.kind == "resume":  # a chat the usage limit cut off: resume it as a chat, now that quota is back
             await self.nudge(project, mission, act.wp, act.run_id, "usage limit reset: resuming", kind="chat",
                              prompt=pl.LIMIT_RESUME)
+        elif act.kind == "check":
+            await self.run_check(project, mission, act.wp)
+        elif act.kind == "check_fix":
+            await self.check_fix(project, mission, act.wp, act.run_id)
         self.invalidate(project, mission)
 
     async def handoff_wp(self, project: str, mission: str, wp: str, target_agent: str,
@@ -1157,7 +1262,8 @@ class Scheduler:
             self.state.log(f"message not delivered: {err}", level="warn", project=project, mission=mission, wp=wp)
 
         runs_list = self.state.runs(project=project, mission=mission, wp=wp, limit=50)
-        parent = next((r for r in runs_list if r.workspace), None)
+        # A check run (the test gate) has a workspace but no agent session: talk to the agent before it.
+        parent = next((r for r in runs_list if r.workspace and not r.is_check), None)
         if not parent:
             return fail("no agent session for this WP yet: dispatch an agent first")
         target = parent
@@ -1316,6 +1422,75 @@ class Scheduler:
         await self.history(project, mission, wp, run.agent,
                            f"Kitty Conductor run #{run.id} ({run.kind}): implementation done, moved to for_review. "
                            f"{_one_line(run.summary)}")
+
+    # ---- the test gate (a project's check_command) ------------------------------
+    async def _check_workspace(self, project: str, mission: str, wp: str) -> Path | None:
+        """Where the WP's code is: the framework's answer, else the workspace its implementer ran in."""
+        try:
+            ws = await asyncio.to_thread(self.fw(project).check_workspace, self.project_path(project), mission, wp)
+        except (FrameworkError, OSError):
+            ws = None
+        if ws is None or not Path(ws).is_dir():
+            impl = next((r for r in self.state.runs(project=project, mission=mission, wp=wp, limit=50)
+                         if r.role == "implement" and r.workspace), None)
+            ws = Path(impl.workspace) if impl else None
+        return Path(ws) if ws is not None and Path(ws).is_dir() else None
+
+    async def run_check(self, project: str, mission: str, wp: str) -> int | None:
+        """Run the project's check command in the WP's worktree as a run of its own (role "check": no agent,
+        its output shown live like a transcript). The next tick reads the exit code: a pass starts the review,
+        a failure goes back to the implementer (see decide)."""
+        pcfg = self.project_cfg(project)
+        key = (project, mission, wp)
+        if not pcfg or not pcfg.check_command or key in self.dispatching:
+            return None
+        self.dispatching.add(key)
+        try:
+            ws = await self._check_workspace(project, mission, wp)
+            if ws is None:
+                self.flag(project, mission, wp, f"the check can't run: {wp}'s worktree wasn't found")
+                return None
+            cmd = pcfg.check_command
+            run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=CHECK, kind=CHECK,
+                                        agent=ACTOR, workspace=str(ws),
+                                        meta={"command": cmd, "timeout_min": pcfg.check_timeout_min})
+            # CI=1: test runners run once instead of watching, and nothing waits for a terminal.
+            launch = Launch(argv=["/bin/sh", "-c", cmd], stdin="", cwd=ws, env={"CI": "1"}, merge_stderr=True,
+                            display_prompt=f"$ {cmd}\n\nRun by Kitty Conductor in {ws} before {wp}'s review.\n")
+            ok = self._launch(run_id, launch)
+            self.state.log(f"check → `{cmd}` (run #{run_id})" if ok else f"check `{cmd}` failed to start",
+                           level="info" if ok else "error", project=project, mission=mission, wp=wp)
+            if not ok:
+                # The conductor's problem, not the implementer's: lost (counts neither way), and the human sees it.
+                err = (self.state.run(run_id).error or "")[:300]
+                self.state.update_run(run_id, status="lost")
+                self.flag(project, mission, wp, f"the check could not start (run {run_id}): {err}")
+            return run_id
+        finally:
+            self.dispatching.discard(key)
+
+    async def check_fix(self, project: str, mission: str, wp: str, check_run_id: int | None) -> int | None:
+        """A failed check goes back to the implementer: its own session is resumed with the output. The WP stays
+        for_review, so no reviewer starts; when the fix run ends, the check runs again."""
+        check = self.state.run(check_run_id) if check_run_id else None
+        impl = next((r for r in self.state.runs(project=project, mission=mission, wp=wp, limit=50)
+                     if r.role == "implement"), None)
+        sid = None
+        if impl is not None:
+            sid = impl.session_id or (parse_session_id(Path(impl.log_path)) if impl.log_path else None)
+        if check is None or impl is None or not impl.workspace or not sid:
+            what = f"run {check.id}" if check else "the check"
+            self.flag(project, mission, wp, f"the check failed ({what}) and there is no implementer session to "
+                                            "send it back to")
+            return None
+        prompt = check_fix_prompt(wp, check.info.get("command") or "the check", check)
+        rid = await self.nudge(project, mission, wp, impl.id, f"the check failed (run {check.id}): fix it",
+                               kind="check_fix", prompt=prompt)
+        if rid is not None:
+            await self.history(project, mission, wp, ACTOR,
+                               f"Kitty Conductor: the check failed (run #{check.id}); sent its output back to "
+                               f"{impl.agent} (run #{rid}) instead of starting a review.")
+        return rid
 
     # ---- `kitty-conductor wp ...` (OpenSpec work packages) ---------------------
     WP_COMMAND_ROLES = {"submit": ("implement",), "approve": ("review",), "reject": ("review",),

@@ -1,4 +1,7 @@
-"""Start, watch and stop agent processes. Each run writes stream-json to <data>/runs/<id>.jsonl."""
+"""Start, watch and stop agent processes. Each run writes stream-json to <data>/runs/<id>.jsonl.
+
+A check run (the test gate) is a plain shell command, not an agent: its log is the command's own output
+(stdout and stderr), its outcome is the exit code, and it has its own timeout (`meta.timeout_min`)."""
 
 from __future__ import annotations
 
@@ -39,7 +42,8 @@ class Runner:
         with stdin_path.open("rb") as inp, log.open("ab") as out, \
                 (self.runs_dir / f"{run_id}.stderr.log").open("ab") as err:
             proc = subprocess.Popen(
-                launch.argv, cwd=launch.cwd, stdin=inp, stdout=out, stderr=err,
+                launch.argv, cwd=launch.cwd, stdin=inp, stdout=out,
+                stderr=subprocess.STDOUT if launch.merge_stderr else err,
                 env=env, start_new_session=True,  # own process group, so stop() kills children too
             )
         self._procs[run_id] = proc
@@ -51,12 +55,17 @@ class Runner:
         ended = []
         for run in self.state.runs(active=True):
             proc = self._procs.get(run.id)
+            limit = (run.info.get("timeout_min") if run.is_check else None) or timeout_min
             if proc is None:
                 # Started by a previous conductor process: we can't wait() on it, only check the pid.
                 if run.pid and _alive(run.pid):
-                    if run.duration > timeout_min * 60:
-                        self.stop(run.id, reason="timeout")
+                    if run.duration > limit * 60:
+                        self._timeout(run)
                         ended.append(run.id)
+                    continue
+                if run.is_check:  # its exit code went with the old conductor: run the check again
+                    self._finish_check(run.id, None, "lost", "the conductor restarted while the check ran")
+                    ended.append(run.id)
                     continue
                 # It ran to the end if its log has a result event (adopted across a conductor restart).
                 ended_ok = "is_error" in parse_result(self.log_path(run.id))
@@ -66,18 +75,48 @@ class Runner:
                 continue
             code = proc.poll()
             if code is None:
-                if run.duration > timeout_min * 60:
-                    self.stop(run.id, reason="timeout")
+                if run.duration > limit * 60:
+                    self._timeout(run)
                     ended.append(run.id)
                 continue
             self._procs.pop(run.id, None)
-            if code == 0:
+            if run.is_check:
+                self._finish_check(run.id, code, "succeeded" if code == 0 else "failed",
+                                   None if code == 0 else f"exit {code}")
+            elif code == 0:
                 empty = self._empty_error(run.id)
                 self._finish(run.id, code, "failed" if empty else "succeeded", empty)
             else:
                 self._finish(run.id, code, "failed")
             ended.append(run.id)
         return ended
+
+    def _timeout(self, run) -> None:
+        """A run over its time limit is stopped. An agent run counts as killed; a check that never finished
+        counts as failed (its output so far goes back to the implementer like any other failure)."""
+        if run.is_check:
+            self.stop(run.id, reason=f"timed out after {run.info.get('timeout_min')} min", status="failed")
+        else:
+            self.stop(run.id, reason="timeout")
+
+    def output_tail(self, run_id: int, limit: int = 6000) -> str:
+        """The end of a plain command's output (a check run's log), for its summary and the fix prompt."""
+        log = self.log_path(run_id)
+        try:
+            with log.open("rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - limit))
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        if size > limit:  # start at a line boundary
+            text = "…" + text.split("\n", 1)[-1]
+        return text.strip()
+
+    def _finish_check(self, run_id: int, code: int | None, status: str, error: str | None = None) -> None:
+        self.state.update_run(run_id, status=status, exit_code=code, ended_at=time.time(),
+                              summary=self.output_tail(run_id) or None, error=error)
 
     def _empty_error(self, run_id: int) -> str | None:
         """None if the agent's run log delivered something; the empty-run error string otherwise.
@@ -129,7 +168,7 @@ class Runner:
         self.state.update_run(run_id, status=status, exit_code=code, ended_at=time.time(),
                               cost_usd=res.get("cost_usd"), summary=res.get("summary"), error=error, **extra)
 
-    def stop(self, run_id: int, reason: str = "stopped by user") -> None:
+    def stop(self, run_id: int, reason: str = "stopped by user", status: str = "killed") -> None:
         run = self.state.run(run_id)
         if not run or not run.active:
             return
@@ -144,7 +183,10 @@ class Runner:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     os.killpg(run.pid, signal.SIGKILL)
-        self._finish(run_id, None, "killed", error=reason)
+        if run.is_check:
+            self._finish_check(run_id, None, status, reason)
+        else:
+            self._finish(run_id, None, status, error=reason)
 
     def active_count(self, agent: str) -> int:
         return sum(1 for r in self.state.runs(active=True) if r.agent == agent)

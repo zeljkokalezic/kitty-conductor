@@ -456,3 +456,101 @@ def test_wp_endpoint_ignores_a_body_that_is_not_an_object(app_and_repo):
                                         agent="claude", session_id="s", workspace=str(repo))
     r = TestClient(app).post("/api/wp/approve", json=["x"], headers={"X-Conductor-Run": str(rid)})
     assert r.status_code == 400 and "WRONG_LANE" in r.json()["error"]
+
+
+# ---- the test gate before review on an OpenSpec change ------------------------------------------------------
+def test_check_gate_runs_in_the_change_worktree_and_retry_runs_it_again(tmp_path, repo):
+    import time
+
+    import yaml
+    from fastapi.testclient import TestClient
+
+    from conductor.web.app import create_app
+    make_change(repo, tasks="- [ ] 1.1 Add mul\n")
+    cfg_path = tmp_path / "conductor.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "projects": [{"path": str(repo), "check_command": "grep -q 'a \\* b' mul.py || { echo 'mul adds'; exit 1; }",
+                      "max_check_failures": 2}],
+        "agents": {"strata": {"binary": "claude-strata"}, "claude": {"binary": "claude"}},
+        "routing": {"implement": "strata", "review": "claude"},
+        "data_dir": str(tmp_path / "data"),
+        "openspec": NO_CLI,
+    }))
+    app = create_app(cfg_path)
+    client = TestClient(app)
+    sched, st = app.state.sched, app.state.sched.state
+    from conductor.health import Health
+    sched.health = {"strata": Health(True, "ok"), "claude": Health(True, "ok")}
+    fw, p = sched.fw(repo.name), repo.name
+    assert fw.check_workspace(repo, "add-mul", "WP01") is None  # no worktree yet
+    wt = Path(fw.prepare_action(repo, "add-mul", "WP01", "implement", "strata").workspace_path)
+    assert fw.check_workspace(repo, "add-mul", "WP01") == wt
+    impl = st.add_run(project=p, mission="add-mul", wp="WP01", role="implement", agent="strata",
+                      session_id="sess-1", workspace=str(wt))
+    st.update_run(impl, status="succeeded")
+    tick(wt / "openspec" / "changes" / "add-mul" / "tasks.md", "1.1")
+    (wt / "mul.py").write_text("def mul(a, b):\n    return a + b\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "WP01")
+    fw.submit_for_review(repo, "add-mul", "WP01", "strata")
+
+    real_launch, agents, reviews = sched._launch, [], []
+    sched._launch = lambda rid, ln: real_launch(rid, ln) if ln.merge_stderr else (agents.append(ln) or True)
+
+    async def fake_review(project, mission, wp, agent):
+        reviews.append((wp, agent))
+    sched.review = fake_review
+
+    def step():
+        sched.invalidate(p, "add-mul")
+        asyncio.run(sched.build_step(p, "add-mul"))
+
+    def finish(rid):
+        end = time.time() + 15
+        while rid not in sched.runner.reap(60):
+            assert time.time() < end, "check did not end"
+            time.sleep(0.05)
+        asyncio.run(sched._log_ended(st.run(rid)))
+        return st.run(rid)
+
+    step()
+    first = st.latest_run(p, "add-mul", "WP01")
+    assert first.is_check and first.workspace == str(wt)
+    assert finish(first.id).status == "failed" and reviews == []
+    assert any("check run" in h["note"] for h in st.wp_history(p, "add-mul", "WP01"))
+    step()  # back to the implementer, the WP stays for_review
+    fix = st.latest_run(p, "add-mul", "WP01")
+    assert fix.kind == "check_fix" and "mul adds" in agents[0].stdin
+    assert fw.wp_lane(repo, "add-mul", "WP01") == "for_review"
+
+    (wt / "mul.py").write_text("def mul(a, b):\n    return a * b\n")
+    git(wt, "commit", "-qam", "fix mul")
+    st.update_run(fix.id, status="succeeded", ended_at=time.time())
+    step()
+    second = st.latest_run(p, "add-mul", "WP01")
+    assert second.is_check
+    client.post(f"/api/runs/{second.id}/stop")  # you stop it: flagged, not counted as a failure
+    assert st.run(second.id).status == "killed"
+    step()
+    assert "was stopped" in st.flags(p, "add-mul")["WP01"]["reason"] and reviews == []
+    r = client.post("/api/retry", data={"project": p, "mission": "add-mul", "wp": "WP01"})
+    assert r.status_code == 200 and "WP01" not in st.flags(p, "add-mul")
+    third = st.latest_run(p, "add-mul", "WP01")
+    assert third.is_check and third.id != second.id
+    assert finish(third.id).status == "succeeded"
+    step()
+    assert reviews == [("WP01", "claude")]
+    # the dashboard shows the gate and the check runs
+    assert "blocks after 2 failed checks in a row" in client.get("/settings").text
+    page = client.get(f"/runs/{third.id}").text
+    assert "WP01 check by kitty-conductor" in page and "Command" in page
+    # Retry on a check only runs it on a for_review WP (a blocked one is handed back with Unblock)
+    fw.block(repo, "add-mul", "WP01", "kitty-conductor", "too many failed checks")
+    sched.invalidate(p, "add-mul")
+    st.set_flag(p, "add-mul", "WP01", "needs_human", "moved to blocked: the check failed")
+    r = client.post("/api/retry", data={"project": p, "mission": "add-mul", "wp": "WP01"})
+    assert r.status_code == 400 and "Unblock" in r.json()["error"] and "WP01" in st.flags(p, "add-mul")
+    assert st.latest_run(p, "add-mul", "WP01").id == third.id
+    board = client.get(f"/p/board/{p}/add-mul").text
+    assert f"#{third.id}</a>\n            check · kitty-conductor" in board
+    assert client.get(f"/m/{p}/add-mul/wp/WP01").status_code == 200

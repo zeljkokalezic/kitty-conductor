@@ -36,7 +36,7 @@
     {% endif %}
     {% if c.flag %}
       {% if run %}<form data-api action="/api/retry">{{ hidden(w.wp_id) }}
-        <button title="Resume the agent's session with the problem above">Retry</button></form>{% endif %}
+        <button title="{{ 'Run the check again' if run.is_check else "Resume the agent's session with the problem above" }}">Retry</button></form>{% endif %}
       <form data-api action="/api/flags/clear">{{ hidden(w.wp_id) }}<button class="ghost">Dismiss</button></form>
     {% endif %}
     {% if w.lane == 'blocked' %}

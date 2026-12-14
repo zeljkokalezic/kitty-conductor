@@ -119,6 +119,11 @@ class SpecKittyFramework:
     def add_history(self, project: Path, mission: str, wp: str, agent: str, note: str) -> None:
         self.kitty.add_history(project, mission, wp, agent, note)
 
+    def check_workspace(self, project: Path, mission: str, wp: str) -> Path | None:
+        """The WP's lane worktree, where the check gate runs (read-only `orchestrator-api resolve-workspace`)."""
+        ws = self.kitty.resolve_workspace(project, mission, wp).get("workspace_path")
+        return Path(ws) if ws else None
+
     def has_python(self, project: Path) -> bool:
         return self.kitty.has_python(project)
 

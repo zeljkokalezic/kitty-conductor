@@ -39,6 +39,14 @@
   </fieldset>
   <button>Save</button>
 </form>
+<h2>Test gate before review (edit conductor.yaml)</h2>
+<dl class="facts">
+  {% for p in cfg.projects %}
+  <dt>{{ p.name }}</dt><dd>{% if p.check_command %}<span class="mono">{{ p.check_command }}</span>
+    <span class="muted">· timeout {{ p.check_timeout_min }} min · blocks after {{ p.max_check_failures }} failed check{{ 's' if p.max_check_failures > 1 }} in a row</span>
+    {% else %}<span class="muted">no <span class="mono">check_command</span>: reviews start straight after the hand-off</span>{% endif %}</dd>
+  {% endfor %}
+</dl>
 <h2>Agent permissions (edit conductor.yaml)</h2>
 <dl class="facts">
   <dt>Mode</dt><dd class="mono">{{ cfg.permissions.permission_mode }}</dd>

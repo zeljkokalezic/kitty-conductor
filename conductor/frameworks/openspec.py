@@ -800,6 +800,11 @@ class OpenSpecFramework:
     def add_history(self, project: Path, mission: str, wp: str, agent: str, note: str) -> None:
         self.state.add_wp_history(project.name, mission, wp, agent, note)
 
+    def check_workspace(self, project: Path, mission: str, wp: str) -> Path | None:
+        """The change's worktree (every WP of a change is built there), where the check gate runs."""
+        wt = self.worktree(project, mission)
+        return wt if (wt / ".git").exists() else None
+
     # ---- merge -------------------------------------------------------------------------------
     @staticmethod
     def merge_preview_label() -> str:
