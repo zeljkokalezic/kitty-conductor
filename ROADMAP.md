@@ -3,7 +3,7 @@
 Proposals for the next iterations, ordered by how far each moves us toward a fully autonomous
 implementation process. Each comes from something seen while building or testing v0.1.
 
-**Suggested next iteration:** 2 + 5 (3 is done). They are cheap and make long unattended runs much more likely
+**Suggested next iteration:** 5 (2 and 3 are done). It is cheap and makes long unattended runs much more likely
 to finish without help. Item 1 is the largest step toward full autonomy and is worth its own iteration.
 
 ## Tier 1: close the autonomy gaps
@@ -12,9 +12,7 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
    `orchestrator-api specify|plan|tasks`. spec-kitty's decision points (`open-decision` /
    `answer-decision`) appear as dashboard cards you answer with one click. This is the biggest
    missing piece: today a person still writes each mission's spec and tasks.
-2. **Escalation instead of blocking.** After N rejections (for example 2), re-route the WP's
-   implementation from `claude-strata` to `claude` before moving it to `blocked`. Most blocks from a
-   local model are capability limits, not spec problems.
+2. ~~**Escalation instead of blocking.**~~ Done (2026-12-14), see below.
 3. ~~**Conductor-run test gate before review.**~~ Done (2026-12-14), see below.
 4. **One-click accept and merge.** A "Ready to land" panel runs `orchestrator-api accept-mission` and
    `spec-kitty merge --dry-run`, shows the result, and runs the real merge after you approve. Keep the
@@ -65,6 +63,16 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
   alone leaves every WP stuck in `in_progress`.
 
 ## Done
+
+- **Escalation after review rejections** (2026-12-14), Tier 1 item 2:
+  - an implementer's (or a project's) `escalation: {to, after}` in conductor.yaml hands a WP rejected `after` times
+    to a stronger agent, with every earlier review cycle, before `max_review_cycles` blocks it; spec-kitty and
+    OpenSpec alike, and nothing changes without one;
+  - review rejections only: failed checks of the test gate don't count;
+  - the escalated WP is reviewed by another agent when the escalation agent is also the reviewer
+    (`escalation.reviewer` or the reviewer's fallback chain; config load refuses neither);
+  - an escalation agent out of quota hands over to its own fallback (never back to the implementer), else the WP
+    is blocked (`when_limited: block`, the default) or waits for quota (`when_limited: wait`).
 
 - **Test gate before review** (2026-12-14), Tier 1 item 3:
   - a per-project `check_command` (with `check_timeout_min` and `max_check_failures`) runs in the WP's worktree

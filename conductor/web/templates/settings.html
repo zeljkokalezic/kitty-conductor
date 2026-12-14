@@ -47,6 +47,16 @@
     {% else %}<span class="muted">no <span class="mono">check_command</span>: reviews start straight after the hand-off</span>{% endif %}</dd>
   {% endfor %}
 </dl>
+<h2>Escalation after review rejections (edit conductor.yaml)</h2>
+<dl class="facts">
+  {% for p in cfg.projects %}{% set esc = cfg.escalation_for(p.name) %}
+  <dt>{{ p.name }}</dt><dd>{% if esc %}after {{ esc.after }} rejection{{ 's' if esc.after > 1 }}, <strong>{{ esc.to }}</strong>
+    takes over from {{ cfg.routing.implement }}
+    <span class="muted">· {{ 'blocks' if esc.when_limited == 'block' else 'waits' }} when {{ esc.to }} is out of quota{% if esc.to == cfg.routing.review %}
+    · reviewed by {{ cfg.review_alternatives(esc.to, esc)|join(' or ') }}{% endif %}</span>
+    {% else %}<span class="muted">none: {{ cfg.routing.implement }} reworks until {{ cfg.limits.max_review_cycles }} rejections block the WP</span>{% endif %}</dd>
+  {% endfor %}
+</dl>
 <h2>Agent permissions (edit conductor.yaml)</h2>
 <dl class="facts">
   <dt>Mode</dt><dd class="mono">{{ cfg.permissions.permission_mode }}</dd>
