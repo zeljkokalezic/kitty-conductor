@@ -154,13 +154,13 @@ def test_codex_adapter_start_and_resume(tmp_path, monkeypatch):
     sb_rev = Sandbox(read_only=[mission, uploads], scratch=tmp_path / "scratch" / "2")
     rev = ad.start("review", "Review WP01", worktree, None, sb_rev)
     rev_fs = _config(rev.argv)["permissions"][CODEX_PROFILE]["filesystem"]
-    assert str(worktree) not in rev_fs  # the reviewer reads the worktree ("/" = read) but can't change it
+    assert rev_fs[str(worktree)] == "write"  # the reviewer's builds and tests write there
+    assert rev_fs[str(mission)] == "read"
     assert rev_fs[str(mission / "tasks")] == "write" and rev_fs[str(sb_rev.scratch)] == "write"
     assert str(uploads / "tasks") not in rev_fs
     rev_note = _config(rev.argv)["developer_instructions"]
-    assert "cannot write in your working directory" in rev_note and str(mission / "tasks") in rev_note
+    assert "don't edit the code under review" in rev_note and str(mission / "tasks") in rev_note
     assert "allowlist" not in rev_note and "Write tool" not in rev_note
-    assert "scratch directory" in rev_note
 
     resumed = ad.resume("review", "Address the feedback", worktree, "thread-123", sb_rev)
     i = resumed.argv.index("resume")
@@ -197,12 +197,13 @@ def test_codex_phase_prompts_expand_spec_kitty_skills(tmp_path, monkeypatch):
     assert ad.start("implement", "/spec-kitty.plan x", tmp_path / "repo", None, sb).stdin == "/spec-kitty.plan x"
 
 
-def test_codex_review_with_openspec_writes_only_the_sandbox(tmp_path):
+def test_codex_review_with_openspec_writes_worktree_and_feedback(tmp_path):
     ad = CodexAdapter(AgentCfg(binary="codex"), Permissions(), framework=OpenSpecFramework())
     feedback = tmp_path / "feedback"
     sb = Sandbox(read_only=[tmp_path / "openspec" / "changes" / "c"], scratch=tmp_path / "s", writable=[feedback])
     fs = _config(ad.start("review", "Review", tmp_path / "wt", None, sb).argv)["permissions"][CODEX_PROFILE]["filesystem"]
-    assert fs == {"/": "read", str(tmp_path / "s"): "write", str(feedback): "write"}
+    assert fs == {"/": "read", str(tmp_path / "wt"): "write", str(tmp_path / "s"): "write", str(feedback): "write",
+                  str(tmp_path / "openspec" / "changes" / "c"): "read"}
 
 
 def test_codex_log_parsing_and_stream_renderer():

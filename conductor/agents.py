@@ -419,8 +419,8 @@ class CodexAdapter:
     """Adapter for OpenAI's Codex CLI (`codex exec --json`).
 
     Codex has no tool allowlist: every shell command runs in its sandbox. The run's sandbox becomes a Codex
-    permission profile: everything readable, writable only where the run may write (the worktree for writers,
-    never for reviewers; the scratch dir; a reviewer's feedback dirs). Codex keeps .git read-only in every
+    permission profile: everything readable, writable only where the run may write (the worktree, for reviewers'
+    builds and tests too; the scratch dir; a reviewer's feedback dirs; mission docs stay read-only). Codex keeps .git read-only in every
     writable root, so commits (and the spec-kitty commands that commit) ask for escalation, which Codex's own
     automatic reviewer approves or refuses (approval_policy on-request, approvals_reviewer auto_review): there
     is no human to ask. Network follows the conductor's policy.network_mode."""
@@ -436,7 +436,7 @@ class CodexAdapter:
         return {**(ClaudeAdapter._env(sb) or {}), **guard}
 
     def _writable(self, role: str, sb: Sandbox | None, cwd: Path) -> list[Path]:
-        dirs: list[Path] = [] if role == "review" else [cwd]
+        dirs: list[Path] = [cwd]  # reviewers too: their builds and tests write output and caches there
         if sb:
             dirs += [sb.scratch, *sb.writable]
             if role == "review":
@@ -455,19 +455,17 @@ class CodexAdapter:
         if writable:
             note += " Other directories you may write: " + ", ".join(str(d) for d in writable) + "."
         if role == "review":
-            note += (f" As the reviewer you cannot write in your working directory ({cwd}); review, don't edit. "
-                     "Tests and builds that write there (build output, caches) fail with a read-only error: point "
-                     "their output at the scratch directory instead (e.g. CARGO_TARGET_DIR, pytest -p no:cacheprovider "
-                     "--basetemp).")
+            note += (f" As the reviewer, run the builds and tests you need in your working directory ({cwd}), "
+                     "but don't edit the code under review: put what needs changing in your feedback.")
         return note
 
     def _config(self, role: str, sb: Sandbox | None, cwd: Path, guard: dict[str, str]) -> list[str]:
         fs: dict[str, str] = {"/": "read"}
         for d in self._writable(role, sb, cwd):
             fs[str(d)] = "write"
-        if sb and role != "review":  # mission docs change only through the framework's own commands
+        if sb:  # mission docs change only through the framework's own commands (a reviewer's feedback dir aside)
             for d in sb.read_only:
-                fs[str(d)] = "read"
+                fs.setdefault(str(d), "read")
         prof = f"permissions.{CODEX_PROFILE}"
         args = ["-c", f"default_permissions={toml_str(CODEX_PROFILE)}",
                 "-c", f"{prof}.filesystem={toml_table(fs)}",

@@ -291,12 +291,12 @@ expanded from spec-kitty's Codex skills (`.agents/skills/spec-kitty.<phase>/SKIL
 Codex has no command allowlist, so the run's sandbox is enforced by Codex's own sandbox instead, as a
 per-run permission profile passed with `-c`:
 
-- **Files.** Everything is readable; only the run's own folders are writable: the worktree for
-  implementers and phases, never for reviewers; the run's scratch folder; a reviewer's feedback folder
-  (the mission's whole `tasks/` folder for spec-kitty, as for agy, since Codex can't narrow it to the
-  feedback files; OpenSpec's feedback folder). The mission's spec documents stay read-only for
-  implementers, as with the other agents. A reviewer's tests and builds can't write build output or
-  caches into the worktree, so its instructions say to point them at its scratch folder.
+- **Files.** Everything is readable; only the run's own folders are writable: the worktree (for
+  reviewers too, so their builds and tests can write output and caches there, as Claude reviewers' shell
+  commands can; their instructions say not to edit the code under review); the run's scratch folder; a
+  reviewer's feedback folder (the mission's whole `tasks/` folder for spec-kitty, as for agy, since Codex
+  can't narrow it to the feedback files; OpenSpec's feedback folder). The mission's spec documents stay
+  read-only, as with the other agents.
 - **Commits.** Codex keeps `.git` read-only even inside a writable worktree, so `git commit`, spec-kitty
   commands that commit and `kitty-conductor` commands need escalation. The run's instructions tell Codex to
   ask for it, and Codex's automatic reviewer (`approval_policy = "on-request"`,
