@@ -21,4 +21,8 @@
 {% if spec_kitty_health and not spec_kitty_health.ok %}
   <span class="pill bad" title="{{ spec_kitty_health.detail }}">spec-kitty · {{ spec_kitty_health.detail }}</span>
 {% endif %}
+{#- other spec frameworks in use (OpenSpec): a pill only while their CLI is broken, like spec-kitty's -#}
+{% for name, h in (framework_health or {}).items() if name != 'spec-kitty' and not h.ok %}
+  <span class="pill bad" title="{{ h.detail }}">{{ name }} · {{ h.detail }}</span>
+{% endfor %}
 {% for name, h in health.items() if cfg.agents[name].health not in local_models %}{{ pill(name, h) }}{% endfor %}

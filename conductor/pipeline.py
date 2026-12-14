@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .frameworks.base import PhaseProgress, PhaseSpec, PipelineConfig
+
 PHASES = ("specify", "plan", "tasks", "analyze", "build", "accept", "merge", "mission-review", "retrospective")
 DESIGN = ("specify", "plan", "tasks", "analyze")
 CLOSEOUT = ("accept", "merge", "mission-review", "retrospective")
@@ -25,6 +27,19 @@ LABELS = {"specify": "Specify", "plan": "Plan", "tasks": "Tasks", "analyze": "An
 ARTIFACT = {"specify": "spec.md", "plan": "plan.md", "tasks": "tasks.md", "analyze": "analysis-report.md",
             "accept": "meta.json (accepted_by)", "merge": "all WPs done", "mission-review": "mission-review-report.md (or mission-review.md)",
             "retrospective": "retrospective.yaml"}
+
+# The spec-kitty pipeline as a framework-agnostic PipelineConfig. The module-level names above stay as
+# spec-kitty's (older code and tests import them); framework-aware code passes `spec=` instead.
+SPEC_KITTY_PIPELINE = PipelineConfig(
+    framework="spec-kitty",
+    phases=tuple(PhaseSpec(p, LABELS[p], "design" if p in DESIGN else "closeout" if p in CLOSEOUT else "build",
+                           ARTIFACT.get(p, "all WPs approved"), confirm_marker=p in ("specify", "plan"))
+                 for p in PHASES),
+    default_pause_after=("specify", "plan", "tasks"),
+    default_pause_before=("merge",),
+    initial_phase="specify",
+    gate_build=False,
+)
 
 # The prompt each phase starts with. Slash commands must be the very first thing in the prompt.
 COMMAND = {
@@ -102,13 +117,7 @@ class MissionStatus:
     analyze_run_at: float = 0.0
 
 
-def phase_stale(phase: str, st: MissionStatus) -> bool:
-    """True when a doc upstream of `phase` changed after the phase last ran, so the phase must run
-    again: tasks is stale when plan.md is newer than the later of tasks.md and the last succeeded tasks
-    run, analyze when plan.md or tasks.md is newer than the later of the analysis report and the last
-    succeeded analyze run. Remediation edits ("fix the findings") hit exactly this case — and the
-    re-run that follows makes the phase fresh again even when the agent only verifies and changes no
-    files, so the comparison never loops. Equal timestamps are fresh; missing files count as 0.0."""
+def _sk_phase_stale(phase: str, st: MissionStatus) -> bool:
     if phase == "tasks":
         return st.tasks and st.plan_mtime > max(st.tasks_mtime, st.tasks_run_at)
     if phase == "analyze":
@@ -117,13 +126,26 @@ def phase_stale(phase: str, st: MissionStatus) -> bool:
     return False
 
 
-def phase_done(phase: str, st: MissionStatus) -> bool:
+def phase_stale(phase: str, st) -> bool:
+    """True when a doc upstream of `phase` changed after the phase last ran, so the phase must run
+    again: tasks is stale when plan.md is newer than the later of tasks.md and the last succeeded tasks
+    run, analyze when plan.md or tasks.md is newer than the later of the analysis report and the last
+    succeeded analyze run. Remediation edits ("fix the findings") hit exactly this case — and the
+    re-run that follows makes the phase fresh again even when the agent only verifies and changes no
+    files, so the comparison never loops. Equal timestamps are fresh; missing files count as 0.0.
+    For other frameworks `st` is a PhaseProgress, which carries the framework's own verdict."""
+    if isinstance(st, PhaseProgress):
+        return bool(st.stale.get(phase))
+    return _sk_phase_stale(phase, st)
+
+
+def _sk_phase_done(phase: str, st: MissionStatus) -> bool:
     merged = st.wps_total > 0 and st.wps_done == st.wps_total
     return {
         "specify": st.spec,
         "plan": st.plan,
-        "tasks": st.tasks and not phase_stale("tasks", st),
-        "analyze": st.analysis and not phase_stale("analyze", st),
+        "tasks": st.tasks and not _sk_phase_stale("tasks", st),
+        "analyze": st.analysis and not _sk_phase_stale("analyze", st),
         "build": st.wps_total > 0 and st.wps_approved == st.wps_total,
         "accept": st.accepted or merged,
         "merge": merged,
@@ -132,16 +154,38 @@ def phase_done(phase: str, st: MissionStatus) -> bool:
     }[phase]
 
 
-def current_phase(st: MissionStatus) -> str | None:
+def phase_done(phase: str, st) -> bool:
+    if isinstance(st, PhaseProgress):
+        return bool(st.done.get(phase))
+    return _sk_phase_done(phase, st)
+
+
+def progress_of(st, spec: PipelineConfig | None = None) -> PhaseProgress:
+    """Any mission status as a PhaseProgress (spec-kitty's MissionStatus is converted)."""
+    if isinstance(st, PhaseProgress):
+        return st
+    spec = spec or SPEC_KITTY_PIPELINE
+    return PhaseProgress(done={p: _sk_phase_done(p, st) for p in spec.ids},
+                         stale={p: _sk_phase_stale(p, st) for p in spec.ids},
+                         unconfirmed=set(st.unconfirmed), open_decisions=list(st.open_decisions))
+
+
+def _spec(spec: PipelineConfig | None) -> PipelineConfig:
+    return spec or SPEC_KITTY_PIPELINE
+
+
+def current_phase(st, spec: PipelineConfig | None = None) -> str | None:
     """The first phase that isn't done; None when the mission is complete."""
-    return next((p for p in PHASES if not phase_done(p, st)), None)
+    return next((p for p in _spec(spec).ids if not phase_done(p, st)), None)
 
 
-def gate_for(phase: str, st: MissionStatus, gates, approvals: set[str]) -> str | None:
+def gate_for(phase: str, st, gates, approvals: set[str], spec: PipelineConfig | None = None) -> str | None:
     """The approval the human owes before `phase` may start, if any: 'after:<prev>' or 'before:<phase>'.
-    An after-gate only applies to the phase right after it, so missions already past it are not stopped."""
-    i = PHASES.index(phase)
-    prev = PHASES[i - 1] if i else None
+    An after-gate only applies to the phase right after it, so missions already past it are not stopped.
+    Gates name phases; a gate on a phase this framework doesn't have never applies."""
+    ids = _spec(spec).ids
+    i = ids.index(phase)
+    prev = ids[i - 1] if i else None
     if prev and prev in gates.pause_after and f"after:{prev}" not in approvals:
         return f"after:{prev}"
     if phase in gates.pause_before and f"before:{phase}" not in approvals:
@@ -149,11 +193,15 @@ def gate_for(phase: str, st: MissionStatus, gates, approvals: set[str]) -> str |
     return None
 
 
-def gate_label(gate: str) -> str:
+GATE_LABELS = {"after:specify": "Approve the spec", "after:plan": "Approve the plan",
+               "after:tasks": "Approve the tasks", "after:propose": "Approve the proposal",
+               "before:merge": "Approve the merge"}
+
+
+def gate_label(gate: str, spec: PipelineConfig | None = None) -> str:
     when, phase = gate.split(":", 1)
-    return {"after:specify": "Approve the spec", "after:plan": "Approve the plan", "after:tasks": "Approve the tasks",
-            "before:merge": "Approve the merge"}.get(gate, f"Approve {'after' if when == 'after' else 'before'} "
-                                                           f"{LABELS.get(phase, phase)}")
+    labels = {**LABELS, **(spec.labels if spec else {})}
+    return GATE_LABELS.get(gate, f"Approve {'after' if when == 'after' else 'before'} {labels.get(phase, phase)}")
 
 
 @dataclass
@@ -176,42 +224,46 @@ HANDOFF_PHASE_NOTE = (
 )
 
 
-def limit_cut(phase: str, run, limited, fallbacks: dict[str, str] | None = None) -> PhaseAction | None:
+def limit_cut(phase: str, run, limited, fallbacks: dict[str, str] | None = None,
+              spec: PipelineConfig | None = None) -> PhaseAction | None:
     """A run the usage limit cut off left nothing for the human to answer: hand off to a fallback agent if
     configured and available, else hold while its agent is out of quota and resume its own session on reset."""
     if run is None or not run.hit_limit:
         return None
+    label = _spec(spec).labels.get(phase, phase)
     if run.agent in limited:
         fb = (fallbacks or {}).get(run.agent)
         if fb:
             return PhaseAction("handoff", phase, f"{run.agent} hit its usage limit; handing off "
-                                                 f"{LABELS.get(phase, phase)} to {fb}", run.id)
-        return PhaseAction("hold", phase, f"{run.agent} hit its usage limit; {LABELS.get(phase, phase)} resumes "
+                                                 f"{label} to {fb}", run.id)
+        return PhaseAction("hold", phase, f"{run.agent} hit its usage limit; {label} resumes "
                                           "automatically when it resets", run.id)
     return PhaseAction("resume", phase, "usage limit reset: resuming", run.id)
 
 
 def answer_cut(latest, limited, before: str | None = None,
-               fallbacks: dict[str, str] | None = None) -> PhaseAction | None:
+               fallbacks: dict[str, str] | None = None, spec: PipelineConfig | None = None) -> PhaseAction | None:
     """A design-phase chat the usage limit cut off mid-answer — the human said "fix the findings, then
     build", the agent started and the limit stopped it: the mission must not move past an unfinished
     answer, so it is handed off to a fallback or held while its agent is out of quota and resumed once
     the limit resets. Only chats on phases strictly before `before` (the current phase) count; the current
     phase's own cut run is handled by limit_cut below. A chat that ended normally, a human stop (killed) or
     a non-chat run does not hold anything."""
-    i = PHASES.index(before) if before in PHASES else len(PHASES)
-    for ph in DESIGN:
-        if PHASES.index(ph) >= i:
+    sp = _spec(spec)
+    ids = sp.ids
+    i = ids.index(before) if before in ids else len(ids)
+    for ph in sp.design:
+        if ids.index(ph) >= i:
             continue
         run = latest.get(ph)
         if run is not None and run.kind == "chat" and run.hit_limit:
-            cut = limit_cut(ph, run, limited, fallbacks=fallbacks)
+            cut = limit_cut(ph, run, limited, fallbacks=fallbacks, spec=sp)
             if cut:
                 # say the whole chain, not just the pause: the fix chat first, then analyze (the doc edits
                 # make it stale), and only then the build the mission was waiting on
-                label = LABELS.get(ph, ph)
+                label = sp.labels.get(ph, ph)
                 tail = ("the build continues only after that, with Analyze re-running first if the plan "
-                        "or tasks changed")
+                        "or tasks changed") if sp is SPEC_KITTY_PIPELINE else "the build continues only after that"
                 if cut.kind == "hold":
                     cut.reason = (f"the {label} fix chat hit {run.agent}'s usage limit mid-answer; it resumes "
                                   f"automatically when the limit resets — {tail}")
@@ -225,41 +277,48 @@ def answer_cut(latest, limited, before: str | None = None,
     return None
 
 
-def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flags: dict,
-               limited=frozenset(), fallbacks: dict[str, str] | None = None) -> PhaseAction:
+def next_phase(st, approvals: set[str], gates, latest: dict, flags: dict,
+               limited=frozenset(), fallbacks: dict[str, str] | None = None,
+               spec: PipelineConfig | None = None) -> PhaseAction:
     """What the mission needs next. `latest`/`nudges`/`flags` are keyed by phase name; `limited` holds the
-    agents out of plan quota right now, and `fallbacks` maps limited agents to ready fallback agents."""
+    agents out of plan quota right now, and `fallbacks` maps limited agents to ready fallback agents.
+    `st` is spec-kitty's MissionStatus or any framework's PhaseProgress; `spec` is the framework's pipeline
+    (spec-kitty's when omitted)."""
+    sp = _spec(spec)
+    pr = progress_of(st, sp)
+    ids, labels, artifacts = sp.ids, sp.labels, sp.artifacts
     working = next((ph for ph, r in latest.items() if r is not None and r.active), None)
     if working:  # never gate, dispatch or finish while any agent is still working on this mission
         return PhaseAction("wait", working, "agent working")
-    phase = current_phase(st)
+    phase = current_phase(pr, sp)
     if phase is None:
         return PhaseAction("complete", reason="every phase is done")
     run = latest.get(phase)
     if phase in flags:
         return PhaseAction("wait", phase, flags[phase].get("reason") or "needs you")
-    if st.open_decisions:
-        origin = st.open_decisions[0].get("origin") or phase
-        return PhaseAction("flag", origin if origin in PHASE_ROLES else phase,
-                           f"{len(st.open_decisions)} open decision(s) need your answer")
-    cut = answer_cut(latest, limited, phase, fallbacks=fallbacks)  # an unfinished fix chat on an earlier phase comes first
+    if pr.open_decisions:
+        origin = pr.open_decisions[0].get("origin") or phase
+        return PhaseAction("flag", origin if origin in sp.phase_roles else phase,
+                           f"{len(pr.open_decisions)} open decision(s) need your answer")
+    cut = answer_cut(latest, limited, phase, fallbacks=fallbacks, spec=sp)  # an unfinished fix chat on an earlier phase comes first
     if cut:
         return cut
-    if phase == "build":
-        return PhaseAction("build", phase)
-    i = PHASES.index(phase)
-    prev = PHASES[i - 1] if i else None
-    if prev in st.unconfirmed and prev not in flags:
+    i = ids.index(phase)
+    prev = ids[i - 1] if i else None
+    if prev in pr.unconfirmed and prev not in flags:
         # Its artifact is there but the limit cut the run off before it confirmed: finish it, unless approved.
-        cut = None if f"after:{prev}" in approvals else limit_cut(prev, latest.get(prev), limited, fallbacks=fallbacks)
+        cut = None if f"after:{prev}" in approvals else limit_cut(prev, latest.get(prev), limited,
+                                                                  fallbacks=fallbacks, spec=sp)
         if cut:
             return cut
         if prev not in gates.pause_after:
             return PhaseAction("flag", prev, f"the agent didn't confirm {prev} is complete: read its last message")
-    gate = gate_for(phase, st, gates, approvals)
+    gate = None if phase == "build" and not sp.gate_build else gate_for(phase, pr, gates, approvals, sp)
     if gate:
         return PhaseAction("gate", phase, gate)
-    if phase_stale(phase, st) and (run is None or run.status == "succeeded"):
+    if phase == "build":
+        return PhaseAction("build", phase)
+    if phase_stale(phase, pr) and (run is None or run.status == "succeeded"):
         # An upstream doc changed after this phase's artifact (remediation edits): run the phase again;
         # the earlier run's outcome and questions are stale. A failed or killed re-run falls through to
         # the flag below, so a failing re-run never loops.
@@ -270,16 +329,16 @@ def next_phase(st: MissionStatus, approvals: set[str], gates, latest: dict, flag
         # answers on the phase page, or presses Retry. Never auto-nudge a question away.
         if run.status == "killed":
             return PhaseAction("flag", phase, f"run {run.id} was stopped")
-        cut = limit_cut(phase, run, limited, fallbacks=fallbacks)
+        cut = limit_cut(phase, run, limited, fallbacks=fallbacks, spec=sp)
         if cut:
             return cut
         if COMPLETE_MARKER in (run.summary or ""):
-            # The agent believes it's done but spec-kitty's artifact isn't there: nothing for the human to
+            # The agent believes it's done but the framework's artifact isn't there: nothing for the human to
             # answer, the agent wrote something else (or somewhere else). Say so instead of "waiting for you".
-            return PhaseAction("flag", phase, f"{run.agent} says {LABELS[phase]} is complete, but "
-                                              f"{ARTIFACT[phase]} is missing: tell it where it must be, or Retry")
+            return PhaseAction("flag", phase, f"{run.agent} says {labels[phase]} is complete, but "
+                                              f"{artifacts[phase]} is missing: tell it where it must be, or Retry")
         if run.kind == "chat":
             return PhaseAction("flag", phase, CHAT_WAITING)
-        return PhaseAction("flag", phase, f"{run.agent} stopped before {ARTIFACT[phase]} was written: read its last "
+        return PhaseAction("flag", phase, f"{run.agent} stopped before {artifacts[phase]} was written: read its last "
                                           "message and reply, or Retry")
     return PhaseAction("dispatch", phase)

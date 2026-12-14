@@ -13,12 +13,12 @@ import time
 import httpx
 
 
-def _api(method: str, path: str, **kw) -> dict:
+def _api(method: str, path: str, timeout: float = 30, **kw) -> dict:
     base = os.environ.get("KITTY_CONDUCTOR_URL")
     if not base or not os.environ.get("KITTY_CONDUCTOR_RUN"):
-        sys.exit("kitty-conductor service only works inside a Kitty Conductor agent run.")
+        sys.exit("kitty-conductor service and wp only work inside a Kitty Conductor agent run.")
     try:
-        r = httpx.request(method, base.rstrip("/") + path, timeout=30,
+        r = httpx.request(method, base.rstrip("/") + path, timeout=timeout,
                           headers={"X-Conductor-Run": os.environ["KITTY_CONDUCTOR_RUN"]}, **kw)
         data = r.json()
     except (httpx.HTTPError, ValueError) as e:

@@ -37,17 +37,18 @@ class AgentCfg(BaseModel):
 class Routing(BaseModel):
     implement: str
     review: str
-    design: str | None = None      # specify, plan, tasks, analyze (default: the reviewer)
-    closeout: str | None = None    # accept, merge, mission review, retrospective (default: the reviewer)
+    design: str | None = None      # specify, plan, tasks, analyze; OpenSpec's propose (default: the reviewer)
+    closeout: str | None = None    # accept, merge, mission review, retrospective; OpenSpec's archive (default: the reviewer)
 
     def for_phase(self, phase: str) -> str:
-        from .pipeline import DESIGN
-        return (self.design if phase in DESIGN else self.closeout) or self.review
+        from .frameworks import all_design_phases
+        return (self.design if phase in all_design_phases() else self.closeout) or self.review
 
 
 class Gates(BaseModel):
-    """Where autopilot stops for the human, besides questions and Decision Moments (which always stop it)."""
-    pause_after: list[str] = Field(default_factory=lambda: ["specify", "plan", "tasks"])
+    """Where autopilot stops for the human, besides questions and Decision Moments (which always stop it).
+    Gates name phases of any framework; a gate on a phase a project's framework doesn't have never applies."""
+    pause_after: list[str] = Field(default_factory=lambda: ["specify", "plan", "tasks", "propose"])
     pause_before: list[str] = Field(default_factory=lambda: ["merge"])
 
 
@@ -99,6 +100,9 @@ class Policy(BaseModel):
 
 class ProjectCfg(BaseModel):
     path: Path
+    # spec-kitty | openspec; detected from .kittify/ or openspec/ when omitted (set it when a project has both)
+    framework: Literal["spec-kitty", "openspec"] | None = None
+    openspec_split_threshold: int = Field(default=6, ge=1)   # fewer tasks than this: one work package
 
     @property
     def name(self) -> str:
@@ -117,6 +121,7 @@ class Config(BaseModel):
     host: str = "127.0.0.1"
     port: int = 9300
     spec_kitty: str = "spec-kitty"
+    openspec: str = "openspec"
 
     @model_validator(mode="after")
     def _check(self) -> "Config":
@@ -130,10 +135,11 @@ class Config(BaseModel):
                 raise ValueError(f"routing.{role} = {name!r} is not a configured agent")
         if self.routing.implement == self.routing.review:
             raise ValueError("routing.implement and routing.review must be different agents")
-        from .pipeline import PHASES
+        from .frameworks import all_phase_ids, detect_framework
+        phases = all_phase_ids()
         for g in (*self.gates.pause_after, *self.gates.pause_before):
-            if g not in PHASES:
-                raise ValueError(f"gates: unknown phase {g!r} (phases: {', '.join(PHASES)})")
+            if g not in phases:
+                raise ValueError(f"gates: unknown phase {g!r} (phases: {', '.join(phases)})")
         for name, acfg in self.agents.items():
             if acfg.fallback is not None:
                 if acfg.fallback not in self.agents:
@@ -146,9 +152,11 @@ class Config(BaseModel):
                     seen.add(cur)
                     cur = self.agents[cur].fallback
         for p in self.projects:
-            if not (p.path / ".kittify").is_dir():
-                raise ValueError(f"{p.path} is not a spec-kitty project (no .kittify/)")
+            p.framework = detect_framework(p.path, p.framework)
         return self
+
+    def frameworks_in_use(self) -> set[str]:
+        return {p.framework or "spec-kitty" for p in self.projects}
 
     def resolve_fallback(self, agent: str, limited: set[str], healthy: dict[str, bool],
                          avoid: set[str] = frozenset()) -> str | None:

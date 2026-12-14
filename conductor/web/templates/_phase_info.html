@@ -27,8 +27,13 @@
   answer {{ 'them' if open_decisions|length > 1 else 'it' }} under the agent's transcript.</div>
 {% endif %}
 
+{% if auto %}
+<p class="muted small">The conductor does this phase itself once you approve it: a local <span class="mono">git merge --no-ff</span>
+  of the change branch into its base branch, then it removes the worktree and the branch. Nothing is pushed.
+  If it can't merge cleanly it changes nothing and tells you why here.</p>
+{% endif %}
 {% if dry_run %}
-<h2>Merge preview <span class="muted small">(spec-kitty merge --dry-run)</span></h2>
+<h2>Merge preview <span class="muted small">({{ merge_label }})</span></h2>
 <pre class="svc-log">{{ dry_run }}</pre>
 {% endif %}
 
@@ -36,11 +41,19 @@
 <p>Accepted by <b>{{ meta.accepted_by }}</b> {{ meta.get('accepted_at', '') }} ({{ meta.get('acceptance_mode', '') }})</p>
 {% endif %}
 
-{% if artifact %}
+{% if artifact and artifact.docs %}
+{#- several documents (OpenSpec's proposal, design, tasks and spec deltas): one section each -#}
+{% for doc in artifact.docs %}
+<details class="review" data-key="doc-{{ phase }}-{{ doc.name }}" {{ 'open' if loop.first }}>
+  <summary><b class="mono">{{ doc.name }}</b> <span class="muted small mono">{{ doc.path }}</span></summary>
+  {% if doc.md %}<article class="md">{{ doc.text|md }}</article>{% else %}<pre class="svc-log">{{ doc.text }}</pre>{% endif %}
+</details>
+{% endfor %}
+{% elif artifact %}
 <h2>{{ artifact_name }}</h2>
 <div class="muted small mono">{{ artifact.path }}</div>
 {% if artifact.front %}<details data-key="front-{{ phase }}"><summary class="muted small">metadata (front matter)</summary><pre class="svc-log">{{ artifact.front }}</pre></details>{% endif %}
-{% if artifact.blank %}<p class="muted">Still spec-kitty's blank template: the agent fills it in once your questions are answered.</p>
+{% if artifact.blank %}<p class="muted">Still {{ framework }}'s blank template: the agent fills it in once your questions are answered.</p>
 <details data-key="blank-{{ phase }}"><summary class="muted small">show the template</summary><article class="md">{{ artifact.text|md }}</article></details>
 {% elif artifact.md %}<article class="md">{{ artifact.text|md }}</article>{% else %}<pre class="svc-log">{{ artifact.text }}</pre>{% endif %}
 {% elif phase != 'merge' and phase != 'accept' %}

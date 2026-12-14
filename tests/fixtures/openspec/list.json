@@ -1,0 +1,35 @@
+{
+  "changes": [
+    {
+      "name": "nested-group",
+      "completedTasks": 0,
+      "totalTasks": 0,
+      "lastModified": "2026-12-14T10:25:37.924Z",
+      "status": "no-tasks",
+      "nested": [
+        "nested-group/inner"
+      ]
+    },
+    {
+      "name": "add-div",
+      "completedTasks": 1,
+      "totalTasks": 2,
+      "lastModified": "2026-12-14T10:25:37.918Z",
+      "status": "in-progress"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "nested_change_directory",
+      "name": "nested-group",
+      "nested": [
+        "nested-group/inner"
+      ],
+      "message": "\"nested-group\" is not a change: it is a folder wrapping openspec/changes/nested-group/inner/. A change must be a directory directly under openspec/changes/, so those nested directories are invisible to OpenSpec while the folder around them is reported as a change. Nested paths are supported under openspec/specs/ only. Rename each nested change to a flat name (for example \"nested-group-inner\")."
+    }
+  ],
+  "root": {
+    "path": "/repo",
+    "source": "nearest"
+  }
+}

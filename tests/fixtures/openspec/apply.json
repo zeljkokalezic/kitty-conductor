@@ -1,0 +1,47 @@
+{
+  "changeName": "add-div",
+  "changeDir": "/repo/openspec/changes/add-div",
+  "schemaName": "spec-driven",
+  "contextFiles": {
+    "proposal": [
+      "/repo/openspec/changes/add-div/proposal.md"
+    ],
+    "specs": [
+      "/repo/openspec/changes/add-div/specs/calc/spec.md"
+    ],
+    "design": [
+      "/repo/openspec/changes/add-div/design.md"
+    ],
+    "tasks": [
+      "/repo/openspec/changes/add-div/tasks.md"
+    ]
+  },
+  "progress": {
+    "total": 2,
+    "complete": 1,
+    "remaining": 1
+  },
+  "tasks": [
+    {
+      "id": "1",
+      "description": "1.1 Add div",
+      "done": true,
+      "sourcePath": "/repo/openspec/changes/add-div/tasks.md",
+      "line": 2
+    },
+    {
+      "id": "2",
+      "description": "1.2 Add tests",
+      "done": false,
+      "sourcePath": "/repo/openspec/changes/add-div/tasks.md",
+      "line": 3
+    }
+  ],
+  "taskTrackingConfigured": true,
+  "state": "ready",
+  "instruction": "Read context files, work through pending tasks, mark complete as you go.\nPause if you hit blockers or need clarification.",
+  "root": {
+    "path": "/repo",
+    "source": "nearest"
+  }
+}

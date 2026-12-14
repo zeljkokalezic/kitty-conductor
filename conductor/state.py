@@ -1,6 +1,7 @@
 """Conductor's own state: runs, autopilot flags, WP flags and the activity feed.
 
-Nothing here duplicates spec-kitty's lane state; lanes are always read from spec-kitty.
+Nothing here duplicates spec-kitty's lane state; lanes are always read from spec-kitty. OpenSpec has no lanes
+of its own, so for OpenSpec changes the conductor keeps them here (wp_lanes, wp_history, mission_meta).
 """
 
 from __future__ import annotations
@@ -73,6 +74,20 @@ CREATE TABLE IF NOT EXISTS approvals (      -- gates the human approved on the d
   project TEXT NOT NULL, mission TEXT NOT NULL, gate TEXT NOT NULL,   -- after:specify | before:merge ...
   approved_at REAL NOT NULL, note TEXT,
   PRIMARY KEY (project, mission, gate)
+);
+CREATE TABLE IF NOT EXISTS wp_lanes (        -- OpenSpec work packages: the conductor owns their lanes
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  lane TEXT NOT NULL, cycles INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+  PRIMARY KEY (project, mission, wp)
+);
+CREATE TABLE IF NOT EXISTS wp_history (      -- OpenSpec work packages' Activity Log
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
+  at REAL NOT NULL, actor TEXT NOT NULL, note TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mission_meta (    -- per-mission facts a backend records (base branch, WP split, ...)
+  project TEXT NOT NULL, mission TEXT NOT NULL, key TEXT NOT NULL, value TEXT,
+  PRIMARY KEY (project, mission, key)
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -270,7 +285,8 @@ class State:
 
     def rename_mission(self, project: str, old: str, new: str) -> None:
         """Everything the conductor recorded under a draft key moves to the mission's real slug."""
-        for table in ("runs", "messages", "services", "wp_flags", "events", "approvals", "autopilot"):
+        for table in ("runs", "messages", "services", "wp_flags", "events", "approvals", "autopilot",
+                      "wp_lanes", "wp_history", "mission_meta"):
             self._x(f"UPDATE OR REPLACE {table} SET mission = ? WHERE project = ? AND mission = ?", (new, project, old))
 
     def approvals(self, project: str, mission: str) -> set[str]:
@@ -280,6 +296,39 @@ class State:
     def approve(self, project: str, mission: str, gate: str, note: str | None = None) -> None:
         self._x("INSERT OR REPLACE INTO approvals (project, mission, gate, approved_at, note) VALUES (?,?,?,?,?)",
                 (project, mission, gate, time.time(), note))
+
+    # ---- OpenSpec lanes, history and mission facts -----------------------------
+    def wp_lanes(self, project: str, mission: str) -> dict[str, dict]:
+        rows = self._q("SELECT wp, lane, cycles, updated_at FROM wp_lanes WHERE project=? AND mission=?",
+                       (project, mission))
+        return {r["wp"]: dict(r) for r in rows}
+
+    def set_wp_lane(self, project: str, mission: str, wp: str, lane: str, cycles: int | None = None) -> None:
+        """Move a WP; `cycles` (review rejections) is kept unless given."""
+        self._x("INSERT INTO wp_lanes (project, mission, wp, lane, cycles, updated_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(project, mission, wp) DO UPDATE SET lane=excluded.lane, updated_at=excluded.updated_at"
+                + (", cycles=excluded.cycles" if cycles is not None else ""),
+                (project, mission, wp, lane, cycles or 0, time.time()))
+
+    def wp_lanes_mtime(self, project: str, mission: str) -> float:
+        rows = self._q("SELECT MAX(updated_at) AS t FROM wp_lanes WHERE project=? AND mission=?", (project, mission))
+        return float(rows[0]["t"] or 0.0) if rows else 0.0
+
+    def add_wp_history(self, project: str, mission: str, wp: str, actor: str, note: str) -> None:
+        self._x("INSERT INTO wp_history (project, mission, wp, at, actor, note) VALUES (?,?,?,?,?,?)",
+                (project, mission, wp, time.time(), actor, note))
+
+    def wp_history(self, project: str, mission: str, wp: str) -> list[dict]:
+        return [dict(r) for r in self._q("SELECT at, actor, note FROM wp_history WHERE project=? AND mission=? "
+                                         "AND wp=? ORDER BY id", (project, mission, wp))]
+
+    def mission_meta(self, project: str, mission: str) -> dict[str, str]:
+        return {r["key"]: r["value"] for r in self._q("SELECT key, value FROM mission_meta WHERE project=? AND "
+                                                      "mission=?", (project, mission))}
+
+    def set_mission_meta(self, project: str, mission: str, key: str, value: str | None) -> None:
+        self._x("INSERT OR REPLACE INTO mission_meta (project, mission, key, value) VALUES (?,?,?,?)",
+                (project, mission, key, value))
 
     # ---- messages to agents -------------------------------------------------
     def add_message(self, project: str, mission: str, wp: str, text: str,

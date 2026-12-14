@@ -9,16 +9,11 @@ from pathlib import Path
 
 import yaml
 
-LANES = ("planned", "claimed", "in_progress", "for_review", "in_review",
-         "approved", "done", "blocked", "canceled")
+from .frameworks.base import LANES, FrameworkError  # noqa: F401  (LANES re-exported for older imports)
 
 
-class KittyError(Exception):
-    def __init__(self, code: str, message: str, data: dict | None = None):
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.message = message
-        self.data = data or {}
+class KittyError(FrameworkError):
+    """A spec-kitty command failed. A FrameworkError, so framework-agnostic callers catch it too."""
 
 
 def parse_envelope(stdout: str) -> dict:

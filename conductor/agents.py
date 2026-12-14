@@ -5,7 +5,11 @@ that point Claude Code at a local model server (Strata app / Project Maya) and p
 Antigravity CLI (`agy`) uses AgyAdapter, translating permissions, sandbox paths, phase workflows, and
 stream-json events.
 
-Agents work the native spec-kitty way. The conductor runs `spec-kitty agent action implement|review`
+Everything framework-specific (what the agent is told, which commands it may run, how a phase's slash
+command is expanded for agy) comes from the project's spec framework backend (conductor/frameworks/); an
+adapter built without one is spec-kitty's, as before frameworks existed.
+
+On spec-kitty, agents work the native spec-kitty way. The conductor runs `spec-kitty agent action implement|review`
 (exactly what /spec-kitty.implement and /spec-kitty.review run) and hands the agent spec-kitty's own
 prompt; the agent finishes with spec-kitty's commands (mark-status, move-task). The conductor watches
 lanes, nudges, escalates and flags.
@@ -16,11 +20,10 @@ from __future__ import annotations
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import AgentCfg, Permissions
-from .pipeline import CLOSEOUT, DESIGN, PHASE_ROLES
 
 SYSTEM_NOTE = (
     "You are running unattended under Kitty Conductor, which dispatches spec-kitty work packages to agents. "
@@ -151,19 +154,29 @@ class Sandbox:
     """What a run may touch besides its worktree."""
     read_only: list[Path]     # e.g. the mission's kitty-specs dir, the conductor's review records: Edit/Write denied
     scratch: Path             # per-run $TMPDIR, read/write
+    writable: list[Path] = field(default_factory=list)   # extra dirs a reviewer may write (OpenSpec feedback)
+
+
+def _default_framework():
+    from .frameworks.spec_kitty import SpecKittyFramework
+    return SpecKittyFramework()
+
+
+def _configured_allow(perms: Permissions, fw, role: str) -> list[str]:
+    group = fw.role_group(role)
+    rules = (perms.review_allowed_tools if group == "review" else perms.design_allowed_tools if group == "design"
+             else perms.closeout_allowed_tools if group == "closeout" else perms.allowed_tools)
+    return fw.filter_allowed(list(rules))
 
 
 class ClaudeAdapter:
-    def __init__(self, cfg: AgentCfg, perms: Permissions):
+    def __init__(self, cfg: AgentCfg, perms: Permissions, framework=None):
         self.cfg = cfg
         self.perms = perms
+        self.fw = framework or _default_framework()
 
     def _common(self, role: str, sb: Sandbox | None, cwd: Path | None = None) -> list[str]:
-        if role in PHASE_ROLES:
-            note = PHASE_EXTRA.get(role, "") + PHASE_NOTE.format(phase=role, service=SERVICE_BIN, shell=SHELL_NOTE)
-        else:
-            note = (SYSTEM_NOTE.format(service=SERVICE_BIN, shell=SHELL_NOTE)
-                    + (" " + REVIEW_NOTE if role == "review" else ""))
+        note = self.fw.system_note(role, SHELL_NOTE, SERVICE_BIN)
         if sb:
             note += f" Scratch directory for this run (read/write; use this literal path, not /tmp): {sb.scratch}"
         # Reviewers run in default mode: any edit not explicitly allowed below is refused (no human to ask).
@@ -173,30 +186,25 @@ class ClaudeAdapter:
         if self.cfg.model:
             args += ["--model", self.cfg.model]
         args += self.cfg.extra_args
-        allow = list(self.perms.review_allowed_tools if role == "review"
-                     else self.perms.design_allowed_tools if role in DESIGN
-                     else self.perms.closeout_allowed_tools if role in CLOSEOUT
-                     else self.perms.allowed_tools)
+        allow = _configured_allow(self.perms, self.fw, role)
         if cwd:  # agents follow SHELL_NOTE and write `git -C <their own dir> diff ...`: same command, same rule
             allow += [f"Bash(git -C {cwd} {r[len('Bash(git '):]}" for r in list(allow)
                       if r.startswith("Bash(git ") and r != "Bash(git *)"]
-        allow += [r for r in BASE_ALLOWED if r not in allow]
+        allow += [r for r in self.fw.base_allowed(role) if r not in allow]
         allow.append(f"Bash({SERVICE_BIN} *)")
         deny: list[str] = ["NotebookEdit"] if role == "review" else []
         # Nothing the conductor starts ever publishes: no pushes, and only the merge phase merges.
         deny += ["Bash(git push*)", "Bash(* --push*)"]
-        if role != "merge":
-            deny += ["Bash(spec-kitty merge*)", "Bash(spec-kitty agent mission merge*)",
-                     "Bash(spec-kitty orchestrator-api merge-mission*)"]
+        deny += self.fw.deny_rules(role)
         if sb:  # "//" = absolute path in Claude Code permission rules
-            for d in [*sb.read_only, sb.scratch]:
+            for d in [*sb.read_only, *sb.writable, sb.scratch]:
                 args += ["--add-dir", str(d)]
             if role == "review":
                 # Claude Code checks every file write against Edit(path) rules: a path-scoped Write(path) allow
                 # rule is ignored, which refused the reviewer's feedback file.
-                allow += [f"Edit(/{d}/tasks/*/review-feedback-*.md)" for d in sb.read_only]
+                allow += self.fw.review_write_rules(sb)
                 allow += [f"Edit(/{sb.scratch}/**)"]
-            else:  # phases write kitty-specs/ through spec-kitty (it isn't in their read_only list)
+            else:  # phases write their mission docs through the framework (they aren't in read_only)
                 for d in sb.read_only:
                     deny += [f"Edit(/{d}/**)", f"Write(/{d}/**)", f"NotebookEdit(/{d}/**)"]
         if deny:
@@ -238,68 +246,35 @@ def translate_bash_to_agy(rule: str) -> str | None:
     return f"command(regex:{'.*'.join(parts)})"
 
 
-def _strip_frontmatter(text: str) -> str:
-    if text.startswith("---\n") and "\n---" in text[4:]:
-        end = text.index("\n---", 4)
-        return text[end + 4:].lstrip("\n")
-    return text
-
-
 class AgyAdapter:
     """Adapter for Google Antigravity CLI (`agy`)."""
 
-    def __init__(self, cfg: AgentCfg, perms: Permissions):
+    def __init__(self, cfg: AgentCfg, perms: Permissions, framework=None):
         self.cfg = cfg
         self.perms = perms
+        self.fw = framework or _default_framework()
 
     @staticmethod
     def _env(sb: Sandbox | None) -> dict[str, str] | None:
         return ClaudeAdapter._env(sb)
 
     def _note(self, role: str, sb: Sandbox | None) -> str:
-        if role in PHASE_ROLES:
-            note = PHASE_EXTRA.get(role, "") + PHASE_NOTE.format(phase=role, service=SERVICE_BIN, shell=AGY_SHELL_NOTE)
-        else:
-            note = (SYSTEM_NOTE.format(service=SERVICE_BIN, shell=AGY_SHELL_NOTE)
-                    + (" " + REVIEW_NOTE if role == "review" else ""))
+        note = self.fw.system_note(role, AGY_SHELL_NOTE, SERVICE_BIN)
         if sb:
             note += f" Scratch directory for this run (read/write; use this literal path, not /tmp): {sb.scratch}"
         return note
 
     @staticmethod
     def _expand_phase_prompt(prompt: str, cwd: Path) -> str:
-        """Expand `/spec-kitty.<cmd> ...` from spec-kitty's workflow/command markdown so `agy` gets the
-        full instructions directly without needing interactive slash-command expansion."""
-        if not prompt.startswith("/spec-kitty."):
-            return prompt
-        first_line, _, rest_lines = prompt.partition("\n")
-        cmd_tok, _, inline_args = first_line.partition(" ")
-        name = cmd_tok[len("/spec-kitty."):].strip()
-        if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            return prompt
-        args = (inline_args + ("\n" + rest_lines if rest_lines else "")).strip()
-        candidates = [
-            cwd / ".agent" / "workflows" / f"spec-kitty.{name}.md",
-            Path.home() / ".agent" / "workflows" / f"spec-kitty.{name}.md",
-            Path.home() / ".claude" / "commands" / f"spec-kitty.{name}.md",
-        ]
-        for path in candidates:
-            try:
-                body = _strip_frontmatter(path.read_text())
-            except OSError:
-                continue
-            return body.replace("$ARGUMENTS", args).strip()
-        return prompt
+        """spec-kitty's `/spec-kitty.<cmd>` expansion (kept for callers from before frameworks existed)."""
+        return _default_framework().expand_slash_command(prompt, cwd)
 
     def _settings_payload(self, role: str, sb: Sandbox | None, cwd: Path | None) -> dict:
-        raw_allow = list(self.perms.review_allowed_tools if role == "review"
-                         else self.perms.design_allowed_tools if role in DESIGN
-                         else self.perms.closeout_allowed_tools if role in CLOSEOUT
-                         else self.perms.allowed_tools)
+        raw_allow = _configured_allow(self.perms, self.fw, role)
         if cwd:
             raw_allow += [f"Bash(git -C {cwd} {r[len('Bash(git '):]}" for r in list(raw_allow)
                           if r.startswith("Bash(git ") and r != "Bash(git *)"]
-        raw_allow += [r for r in BASE_ALLOWED if r not in raw_allow]
+        raw_allow += [r for r in self.fw.base_allowed(role) if r not in raw_allow]
         raw_allow.append(f"Bash({SERVICE_BIN} *)")
 
         allow: list[str] = []
@@ -309,18 +284,17 @@ class AgyAdapter:
                 allow.append(translated)
 
         deny: list[str] = ["command(git push)", "command(regex:git push.*)", "command(regex:.* --push.*)"]
-        if role != "merge":
-            deny += ["command(spec-kitty merge)", "command(spec-kitty agent mission merge)",
-                     "command(spec-kitty orchestrator-api merge-mission)"]
+        deny += self.fw.agy_deny_rules(role)
         ask: list[str] = []
 
         if sb:
             for d in sb.read_only:
                 allow.append(f"read_file({d})")
+            for d in sb.writable:
+                allow.append(f"read_file({d})")
             allow.append(f"write_file({sb.scratch})")
             if role == "review":
-                for d in sb.read_only:
-                    allow.append(f"write_file({d / 'tasks'})")
+                allow += self.fw.agy_review_write(sb)
             else:
                 for d in sb.read_only:
                     deny.append(f"write_file({d})")
@@ -352,13 +326,13 @@ class AgyAdapter:
         if self.cfg.model:
             args += ["--model", self.cfg.model]
         if sb:
-            for d in [*sb.read_only, sb.scratch]:
+            for d in [*sb.read_only, *sb.writable, sb.scratch]:
                 args += ["--add-dir", str(d)]
         args += self.cfg.extra_args
         return args
 
     def start(self, role: str, prompt: str, cwd: Path, session_id: str | None, sb: Sandbox | None = None) -> Launch:
-        body = self._expand_phase_prompt(prompt, cwd) if role in PHASE_ROLES else prompt
+        body = self.fw.expand_slash_command(prompt, cwd) if self.fw.is_phase(role) else prompt
         full_prompt = f"<conductor-instructions>\n{self._note(role, sb)}\n</conductor-instructions>\n\n{body}"
         stdin = json.dumps({"event": "user", "message": {"content": full_prompt}}) + "\n"
         return Launch([self.cfg.binary, *self._common(role, sb, cwd)], stdin, cwd, self._env(sb),
@@ -370,8 +344,9 @@ class AgyAdapter:
                       stdin, cwd, self._env(sb), display_prompt=prompt)
 
 
-def adapter_for(cfg: AgentCfg, perms: Permissions) -> ClaudeAdapter | AgyAdapter:
-    return AgyAdapter(cfg, perms) if cfg.kind == "agy" else ClaudeAdapter(cfg, perms)
+def adapter_for(cfg: AgentCfg, perms: Permissions, framework=None) -> ClaudeAdapter | AgyAdapter:
+    """The agent's adapter for a project's spec framework (spec-kitty when none is given)."""
+    return AgyAdapter(cfg, perms, framework) if cfg.kind == "agy" else ClaudeAdapter(cfg, perms, framework)
 
 
 USAGE_LIMIT = "usage_limit_reached"   # the result event's api_error when the plan limit cut a run off

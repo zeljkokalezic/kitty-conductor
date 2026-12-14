@@ -1,5 +1,6 @@
 """kitty-conductor serve --config conductor.yaml
-kitty-conductor service start|logs|wait|stop|list   (used by agents inside a conductor run)"""
+kitty-conductor service start|logs|wait|stop|list   (used by agents inside a conductor run)
+kitty-conductor wp submit|approve|reject|block       (OpenSpec work packages, used by agents inside a run)"""
 
 from __future__ import annotations
 
@@ -34,10 +35,15 @@ def main() -> None:
         if name == "wait":
             x.add_argument("--timeout", type=int, default=900, help="seconds to wait for it to exit")
     vs.add_parser("list")
+    from .wp_cli import add_parser as add_wp_parser
+    add_wp_parser(sub)
     args = ap.parse_args()
     if args.cmd == "service":
         from .service_cli import run
         sys.exit(run(args))
+    if args.cmd == "wp":
+        from .wp_cli import run as run_wp
+        sys.exit(run_wp(args))
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # Strata health probe runs every tick

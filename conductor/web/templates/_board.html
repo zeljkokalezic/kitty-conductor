@@ -15,7 +15,8 @@
 
 {% if snap.error %}<div class="banner bad">{{ snap.error }}</div>{% endif %}
 {% if snap.complete and snap.wps|selectattr('lane', 'equalto', 'approved')|list %}
-<div class="banner good"><b>All work packages are approved.</b> The pipeline above takes it from here: accept, then the merge gate waits for you.</div>
+<div class="banner good"><b>All work packages are approved.</b> The pipeline above takes it from here:
+  {{ 'the merge gate waits for you, then the change is archived' if frameworks.get(project) == 'openspec' else 'accept, then the merge gate waits for you' }}.</div>
 {% endif %}
 
 <div class="board">

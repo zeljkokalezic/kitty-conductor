@@ -1,0 +1,18 @@
+{
+  "archive": {
+    "change": "add-div",
+    "archivedAs": "2026-12-14-add-div",
+    "path": "/repo/openspec/changes/archive/2026-12-14-add-div",
+    "specsUpdated": true,
+    "totals": {
+      "added": 1,
+      "modified": 0,
+      "removed": 0,
+      "renamed": 0
+    }
+  },
+  "root": {
+    "path": "/repo",
+    "source": "nearest"
+  }
+}
