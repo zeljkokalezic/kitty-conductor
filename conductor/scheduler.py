@@ -533,7 +533,7 @@ class Scheduler:
             logs = [(r.id, Path(r.log_path)) for r in recent if r.agent == name and r.log_path][:8]
             from_runs = await asyncio.to_thread(usage.latest, logs)
             polled = self._polled.get((acfg.kind, acfg.binary, acfg.model or "")) or self._polled.get(acfg.binary)
-            if polled and polled.source in usage.NO_WINDOW_SOURCES and not polled.error:
+            if polled and polled.source in usage.NO_WINDOW_SOURCES:  # (a failed poll keeps the source)
                 # No plan windows to poll, but a run can still be cut off by the key's quota: count the agent
                 # limited until the time the error names, or for a while when it names none.
                 until = (from_runs.resets_at or from_runs.at + API_KEY_QUOTA_BACKOFF
@@ -585,6 +585,10 @@ class Scheduler:
                 if not u.windows and u.source not in usage.NO_WINDOW_SOURCES and prev and prev.windows:
                     # keep the last good reading, show the error
                     u = usage.Usage(prev.windows, prev.status, prev.resets_at, prev.at, None, prev.source, u.error)
+                elif (u.error and not u.windows and not u.source and prev and not prev.error
+                      and prev.source in usage.NO_WINDOW_SOURCES):
+                    # a login with no plan windows stays ready through a failed check (the app server timing out)
+                    u = usage.Usage([], prev.status, prev.resets_at, prev.at, None, prev.source, u.error)
                 self._polled[key] = u
             await self.refresh_health()
             await self.bump()

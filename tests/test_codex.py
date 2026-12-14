@@ -110,6 +110,11 @@ def test_git_push_guard_blocks_pushes_but_not_fetches(tmp_path):
     assert _git(other, "branch", env=clean).stdout.strip() == ""
     assert _git(remote, "branch", env=clean).stdout.split() == ["seed"]
 
+    # A pushurl that is the start of a fetch URL (here a submodule's) gets no insteadOf rule: it would block fetches.
+    assert ".insteadof'" in git_push_guard(clean, repo)["GIT_CONFIG_PARAMETERS"]
+    _git(repo, "config", "submodule.lib.url", f"{other}-lib", env=clean)
+    assert ".insteadof'" not in git_push_guard(clean, repo)["GIT_CONFIG_PARAMETERS"]
+
     # It adds to what the environment already passes through git's -c channel, and works outside a repo too.
     g = git_push_guard({"GIT_CONFIG_PARAMETERS": "'core.quotepath'='false'"}, tmp_path / "not-a-repo")
     assert g["GIT_CONFIG_PARAMETERS"].startswith("'core.quotepath'='false' ")
@@ -245,6 +250,12 @@ def test_codex_usage_limit_cuts_the_run(tmp_path):
     assert usage.parse_codex_retry_at("no date here") is None
     # A reset later the same day is named by its time alone.
     one_pm = time.mktime(time.strptime("2026-12-14 13:00", "%Y-%m-%d %H:%M"))
+    # Read against when the log was written, not when it is read (after a restart, say).
+    same_day = tmp_path / "same_day.jsonl"
+    same_day.write_text(json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit. "
+                                    "Try again at 6:30 PM."}}) + "\n")
+    os.utime(same_day, (one_pm, one_pm))
+    assert usage.from_log(same_day).resets_at == one_pm + 5.5 * 3600
     assert usage.parse_codex_retry_at("or try again at 6:30 PM.", now=one_pm) == one_pm + 5.5 * 3600
     assert usage.parse_codex_retry_at("or try again at 9:15 AM.", now=one_pm) == one_pm + 20.25 * 3600
 
@@ -311,6 +322,10 @@ def test_codex_rate_limits_from_the_app_server():
                               "rateLimitReachedType": "rate_limit_reached"}}
     r = usage.parse_codex_rate_limits(reached, now=1000.0)
     assert r.limited and r.resets_at == 4102444800
+    # Reached at 99.6% (shown rounded): the fullest window blocks, not the one that resets last.
+    reached["rateLimits"]["secondary"] = {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 4103000000}
+    r2 = usage.parse_codex_rate_limits(reached, now=1000.0)
+    assert r2.limited and r2.resets_at == 4102444800
     assert usage.parse_codex_rate_limits({}) is None
     assert usage.parse_codex_rate_limits({"rateLimitsByLimitId": [], "rateLimits": None}) is None
 

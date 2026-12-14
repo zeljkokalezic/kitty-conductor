@@ -104,8 +104,8 @@ AGY_SHELL_NOTE = (
 CODEX_SHELL_NOTE = (
     "Run git in another directory with `git -C <path> ...`, never `cd <path> && git ...`. "
     "Your shell commands run in Codex's sandbox: you can read files anywhere, but you can write only where this "
-    "run allows it (your working directory unless you are reviewing, the scratch directory, and any directory "
-    "named below). Git metadata (.git) and the conductor's own state stay read-only inside the sandbox, so "
+    "run allows it (your working directory, the scratch directory, and any directory named below). "
+    "Git metadata (.git) and the conductor's own state stay read-only inside the sandbox, so "
     "`git commit`, spec-kitty commands that record or commit, and `kitty-conductor` commands fail there with a "
     "read-only error: rerun exactly that command with escalated permissions, and Codex reviews the request "
     "automatically. Never push: pushes are blocked. "
@@ -386,9 +386,10 @@ def _sq(value: str) -> str:
 
 
 def _remote_urls(cwd: Path) -> tuple[list[str], list[str]]:
-    """The (url, pushurl) values of the repository's remotes, as git config has them."""
+    """The fetch URLs (remotes' and submodules') and the remotes' pushurls, as git config has them."""
     try:
-        out = subprocess.run(["git", "-C", str(cwd), "config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
+        out = subprocess.run(["git", "-C", str(cwd), "config", "--get-regexp",
+                              r"^(remote\..*\.(url|pushurl)|submodule\..*\.url)$"],
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return [], []
@@ -405,11 +406,11 @@ def git_push_guard(base: dict[str, str], cwd: Path | None = None) -> dict[str, s
     """GIT_CONFIG_PARAMETERS (git's own `-c` channel, added to what the environment already has) that make every
     push fail: any URL, and each remote's own URL, is rewritten to CODEX_NO_PUSH. Git picks the longest
     matching pushInsteadOf, so a rule for the full remote URL beats a user's shorter one; a remote with its own
-    pushurl ignores pushInsteadOf, so that pushurl is rewritten with insteadOf (unless it is also a fetch URL,
-    which would block fetches too)."""
+    pushurl ignores pushInsteadOf, so that pushurl is rewritten with insteadOf, a prefix rule that applies to
+    fetches too: left out when the pushurl is the start of a fetch URL, which it would block."""
     urls, push = _remote_urls(cwd) if cwd else ([], [])
     rules = [("pushinsteadof", "")] + [("pushinsteadof", u) for u in dict.fromkeys(urls)]
-    rules += [("insteadof", u) for u in dict.fromkeys(push) if u not in urls]
+    rules += [("insteadof", u) for u in dict.fromkeys(push) if not any(f.startswith(u) for f in urls)]
     params = " ".join(f"{_sq(f'url.{CODEX_NO_PUSH}.{kind}')}={_sq(u)}" for kind, u in rules)
     prev = (base.get("GIT_CONFIG_PARAMETERS") or "").strip()
     return {"GIT_CONFIG_PARAMETERS": f"{prev} {params}" if prev else params}

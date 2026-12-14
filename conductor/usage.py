@@ -10,8 +10,10 @@ Two sources, newest wins:
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -117,7 +119,8 @@ NO_WINDOW_SOURCES = {"agy api key", "codex api key", "codex plan"}
 CODEX_OK = Usage([], "allowed", None)   # parse_event: a Codex turn finished (any earlier error is over)
 
 
-def parse_event(ev: dict) -> Usage | None:
+def parse_event(ev: dict, now: float | None = None) -> Usage | None:
+    """`now`: when the event was written (a Codex reset given as a clock time alone is the next one after it)."""
     t = ev.get("type")
     if t in ("turn.failed", "error", "turn.completed", "turn.started"):  # Codex (`codex exec --json`)
         if t == "turn.started":
@@ -127,7 +130,7 @@ def parse_event(ev: dict) -> Usage | None:
         err = ev.get("error") if t == "turn.failed" else None
         msg = str((err.get("message") if isinstance(err, dict) else err) or ev.get("message") or "")
         if msg and not msg.lstrip().lower().startswith("reconnecting") and _AGY_QUOTA_ERR.search(msg):
-            return Usage([], "rejected", parse_codex_retry_at(msg))
+            return Usage([], "rejected", parse_codex_retry_at(msg, now))
         return None
     if ev.get("event") == "result":
         r = ev.get("result") or {}
@@ -166,7 +169,7 @@ def from_log(path: Path, tail_bytes: int = 2_000_000) -> Usage | None:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        u = parse_event(ev) if isinstance(ev, dict) else None
+        u = parse_event(ev, now=mtime) if isinstance(ev, dict) else None
         if u is CODEX_OK:  # the turn finished: the agent can work, whatever earlier runs said
             return Usage([], "allowed", None, at=mtime)
         if u:
@@ -362,7 +365,9 @@ def parse_codex_rate_limits(result: dict, now: float | None = None) -> Usage | N
         return None
     order = list(LABELS)
     wins.sort(key=lambda w: order.index(w.name) if w.name in order else len(order))
-    blocked = [w for w in wins if w.status == "rejected"] or (wins if reached else [])
+    # Limit reached but no window at 100% (rounding): the fullest window is the one that blocks, not the longest.
+    blocked = [w for w in wins if w.status == "rejected"] or ([max(wins, key=lambda w: w.utilization)] if reached
+                                                              else [])
     return Usage(wins, "rejected" if blocked else "allowed",
                  max((w.resets_at or 0) for w in blocked) or None if blocked else None,
                  at=now or time.time(), source="codex usage")
@@ -372,7 +377,7 @@ def _app_server_calls(binary: str, cwd: Path, calls: list[tuple[str, dict | None
     """Run `codex app-server` (JSON-RPC over stdio), make the calls in order, and return {method: response}.
     A response is the message's `result` or `error` object. Stops at the deadline and kills the server."""
     proc = subprocess.Popen([binary, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True)
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
     lines: queue.Queue = queue.Queue()
 
     def pump() -> None:
@@ -409,7 +414,10 @@ def _app_server_calls(binary: str, cwd: Path, calls: list[tuple[str, dict | None
             if isinstance(msg, dict) and msg.get("id") in ids:
                 out[ids[msg["id"]]] = msg.get("result") if "result" in msg else {"error": msg.get("error")}
     finally:
-        proc.kill()
+        try:  # the whole group: the app server may have started helpers (MCP servers) of its own
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:

@@ -304,7 +304,8 @@ per-run permission profile passed with `-c`:
 - **Pushes** are blocked for every command, escalated or not: the run's environment passes git config
   (`GIT_CONFIG_PARAMETERS`, also set through Codex's `shell_environment_policy`) that rewrites every push
   URL, and each remote's own URL and `pushurl`, to a scheme git can't use. Fetches work. Two cases aren't
-  covered: a remote whose `pushurl` is also its fetch URL, and a push to a URL typed on the command line
+  covered: a remote whose `pushurl` is the start of a fetch URL (its own, another remote's or a
+  submodule's), and a push to a URL typed on the command line
   when your own git config has a `pushInsteadOf` rule for it. There the run's instructions and Codex's
   automatic reviewer are what stop a push.
 - **Network** follows `policy.network_mode` (`enabled` by default).
