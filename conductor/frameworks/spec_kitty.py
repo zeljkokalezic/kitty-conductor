@@ -185,6 +185,11 @@ class SpecKittyFramework:
     def agy_review_write(self, sb) -> list[str]:
         return [f"write_file({d / 'tasks'})" for d in sb.read_only]
 
+    def codex_review_write(self, sb) -> list[Path]:
+        """The reviewer writes its review-feedback-N.md under the mission's tasks/ (Codex permission profile).
+        Codex can't scope that to the feedback files, so the folder is writable, as for agy."""
+        return [d / "tasks" for d in sb.read_only if (d / "tasks").is_dir()]
+
     def is_phase(self, role: str) -> bool:
         return role in pl.PHASE_ROLES
 
@@ -194,9 +199,11 @@ class SpecKittyFramework:
             return "review"
         return "design" if role in pl.DESIGN else "closeout" if role in pl.CLOSEOUT else "implement"
 
-    def expand_slash_command(self, prompt: str, cwd: Path) -> str:
-        """Expand `/spec-kitty.<cmd> ...` from spec-kitty's workflow/command markdown so `agy` gets the
-        full instructions directly without needing interactive slash-command expansion."""
+    def expand_slash_command(self, prompt: str, cwd: Path, agent: str | None = None) -> str:
+        """Expand `/spec-kitty.<cmd> ...` from spec-kitty's workflow/command markdown so `agy` and `codex exec`
+        get the full instructions directly without needing interactive slash-command expansion. For Codex,
+        spec-kitty installs its commands as skills (.agents/skills/spec-kitty.<cmd>/SKILL.md), read only when
+        `agent` is "codex"."""
         if not prompt.startswith("/spec-kitty."):
             return prompt
         first_line, _, rest_lines = prompt.partition("\n")
@@ -210,6 +217,10 @@ class SpecKittyFramework:
             Path.home() / ".agent" / "workflows" / f"spec-kitty.{name}.md",
             Path.home() / ".claude" / "commands" / f"spec-kitty.{name}.md",
         ]
+        skills = [base / f"spec-kitty.{name}" / "SKILL.md"
+                  for base in (cwd / ".agents" / "skills", Path.home() / ".agents" / "skills")]
+        if agent == "codex":  # its skills first; the other files are rendered for other agents
+            return expand_from(skills, args, append_args=True) or expand_from(candidates, args) or prompt
         return expand_from(candidates, args) or prompt
 
 

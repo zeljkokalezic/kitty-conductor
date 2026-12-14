@@ -13,8 +13,8 @@ ROLES = ("implement", "review")
 
 class AgentCfg(BaseModel):
     binary: str
-    adapter: Literal["claude", "agy"] | None = None  # inferred from binary name when omitted
-    kitty_agent: str | None = None       # value passed to `spec-kitty ... --agent` (claude | antigravity)
+    adapter: Literal["claude", "agy", "codex"] | None = None  # inferred from binary name when omitted
+    kitty_agent: str | None = None       # value passed to `spec-kitty ... --agent` (claude | antigravity | codex)
     health: str | None = None            # "strata" / "maya" -> probe a local model server before dispatch
     max_parallel: int = 1
     model: str | None = None             # optional --model passed to the agent CLI
@@ -25,12 +25,13 @@ class AgentCfg(BaseModel):
     def kind(self) -> str:
         if self.adapter is not None:
             return self.adapter
-        return "agy" if Path(self.binary).name == "agy" else "claude"
+        name = Path(self.binary).name
+        return name if name in ("agy", "codex") else "claude"
 
     @model_validator(mode="after")
     def _defaults(self) -> "AgentCfg":
         if self.kitty_agent is None:
-            self.kitty_agent = "antigravity" if self.kind == "agy" else "claude"
+            self.kitty_agent = {"agy": "antigravity", "codex": "codex"}.get(self.kind, "claude")
         return self
 
 

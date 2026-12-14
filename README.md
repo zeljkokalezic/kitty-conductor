@@ -71,8 +71,9 @@ stateDiagram-v2
   write code at all, and spec-kitty commands are scoped per role.
 - **Safety rails.** Review-cycle budgets, stalled-agent nudges, usage-limit awareness for local model servers
   with automatic handoff to a fallback agent, one dispatch at a time per WP and per worktree.
-- **More than Claude.** First-class support for the Google Antigravity CLI (`agy`) alongside Claude Code and
-  local-model wrappers; any agent can name a `fallback` that takes over while it is at its usage limit.
+- **More than Claude.** First-class support for the Google Antigravity CLI (`agy`) and OpenAI's Codex CLI
+  (`codex`) alongside Claude Code and local-model wrappers; any agent can name a `fallback` that takes over
+  while it is at its usage limit.
 
 ## Screenshots
 | | |
@@ -265,7 +266,68 @@ Quota is tracked from `agy usage --json` and shown in the agent pill alongside C
 / `429` errors in a run log mark the agent limited, exactly like Claude's plan limit. With API-key auth
 (`GEMINI_API_KEY`) usage checking is unavailable and the agent is treated as ready without quota windows.
 
-### Fallback on usage limit
+## Codex agent (codex)
+
+OpenAI's [Codex CLI](https://github.com/openai/codex) is a first-class agent too. Install it
+(`npm install -g @openai/codex`), sign in once with `codex login` (your ChatGPT plan, or an API key), and
+add it with `binary: codex`; the adapter is inferred from the binary name (or set `adapter: codex`):
+
+```yaml
+agents:
+  codex:
+    binary: codex
+    adapter: codex            # optional; inferred from the binary name
+    # model: <name>         # optional; Codex's own default otherwise
+    max_parallel: 1
+```
+
+The conductor runs `codex exec --json` headless with the prompt on stdin, and resumes a WP's session with
+`codex exec resume <thread_id>` for chat, nudges and held runs. Its runs render live in the transcript
+(messages, shell commands with their output, file edits, token counts). `/spec-kitty.<phase>` prompts are
+expanded from spec-kitty's Codex skills (`.agents/skills/spec-kitty.<phase>/SKILL.md`, installed by
+`spec-kitty init --ai codex`), since `codex exec` doesn't expand them itself. For OpenSpec, add `codex` to
+`openspec init --tools`.
+
+Codex has no command allowlist, so the run's sandbox is enforced by Codex's own sandbox instead, as a
+per-run permission profile passed with `-c`:
+
+- **Files.** Everything is readable; only the run's own folders are writable: the worktree (for
+  reviewers too, so their builds and tests can write output and caches there, as Claude reviewers' shell
+  commands can; their instructions say not to edit the code under review); the run's scratch folder; a
+  reviewer's feedback folder (the mission's whole `tasks/` folder for spec-kitty, as for agy, since Codex
+  can't narrow it to the feedback files; OpenSpec's feedback folder). The mission's spec documents stay
+  read-only, as with the other agents.
+- **Commits.** Codex keeps `.git` read-only even inside a writable worktree, so `git commit`, spec-kitty
+  commands that commit and `kitty-conductor` commands need escalation. The run's instructions tell Codex to
+  ask for it, and Codex's automatic reviewer (`approval_policy = "on-request"`,
+  `approvals_reviewer = "auto_review"`) approves or declines each request; no human is asked.
+- **Pushes** are blocked for every command, escalated or not: the run's environment passes git config
+  (`GIT_CONFIG_PARAMETERS`, also set through Codex's `shell_environment_policy`) that rewrites every push
+  URL, and each remote's own URL and `pushurl`, to a scheme git can't use. Fetches work. Two cases aren't
+  covered: a remote whose `pushurl` is the start of a fetch URL (its own, another remote's or a
+  submodule's), and a push to a URL typed on the command line
+  when your own git config has a `pushInsteadOf` rule for it. There the run's instructions and Codex's
+  automatic reviewer are what stop a push.
+- **Network** follows `policy.network_mode` (`enabled` by default).
+
+Usage is read from Codex's app server (`codex app-server`, `account/rateLimits/read`), which needs no extra
+credentials, and the pill shows the plan's 5-hour and weekly windows. "You've hit your usage limit" errors
+in a run log mark the agent limited until the time Codex names, like Claude's plan limit. With API-key
+sign-in, or a plan that reports no windows, the agent is treated as ready; a quota error in a run then marks
+it limited for 15 minutes (or until the time the error names), so its fallback takes over and the cut-off
+run is retried after that. Antigravity with an API key works the same way.
+
+How it differs from the other agents:
+
+- Claude's per-role allowlists and deny rules (`permissions.*` in `conductor.yaml`) don't apply: Codex
+  can run any command its sandbox allows, and the escalated ones are judged by Codex's automatic reviewer
+  rather than matched against a list. For example the deny on `spec-kitty merge` outside the merge phase
+  isn't enforced for Codex; the run's instructions still say what each role may do.
+- Runs report tokens, not cost.
+- The conductor's instructions go in as Codex `developer_instructions` when a session starts; a resumed
+  session keeps the ones it started with.
+
+## Fallback on usage limit
 
 Any agent can name another configured agent as its `fallback`, editable in `/settings`:
 
@@ -340,7 +402,7 @@ projects:
 openspec: openspec                 # the CLI (npm install -g @fission-ai/openspec), checked on /p/health
 ```
 
-Set the project up with `openspec init --tools claude --scope project` (add `antigravity` for agy), so its
+Set the project up with `openspec init --tools claude --scope project` (add `antigravity` for agy, `codex` for Codex), so its
 skills live in the repo. An OpenSpec change runs through a shorter pipeline:
 
 ```
@@ -454,7 +516,7 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
   The same goes for a chat reply, a phase run (specify, plan, mission review, …) and a new mission's
   specify run that the limit cuts off mid-turn: held, then resumed in the same session. A run that ended
   normally, such as an agent stopping to ask you something, still waits for you, limit or not. Antigravity
-  quotas work the same way, and an agent with a `fallback` hands its cut-off work to that agent instead of
+  and Codex quotas work the same way, and an agent with a `fallback` hands its cut-off work to that agent instead of
   holding it (see [Fallback on usage limit](#fallback-on-usage-limit)).
 - **spec-kitty gates.** `agent action implement` refuses until `/spec-kitty.analyze` has written a current
   `analysis-report.md`; the conductor flags the WP with that message.
@@ -475,7 +537,7 @@ State lives in `.conductor/`:
 | `conductor/frameworks/` | the framework layer: detection, each framework's pipeline, and the spec-kitty and OpenSpec backends |
 | `conductor/wp_cli.py` | `kitty-conductor wp`, how agents hand OpenSpec work packages on |
 | `conductor/scheduler.py` | `decide()`, a pure decision table, plus the async loop that executes its actions |
-| `conductor/agents.py` | Claude Code / local-model / Antigravity adapter argv, per-role sandbox, system notes, transcript rendering |
-| `conductor/usage.py` | Claude plan usage limits from `rate_limit_event` lines, Antigravity quotas from `agy usage --json` |
+| `conductor/agents.py` | Claude Code / local-model / Antigravity / Codex adapter argv, per-role sandbox, system notes, transcript rendering |
+| `conductor/usage.py` | Claude plan usage limits from `rate_limit_event` lines, Antigravity quotas from `agy usage --json`, Codex limits from its app server |
 | `conductor/runner.py` | process groups, logs, timeouts, reaping |
 | `conductor/web/` | FastAPI pages and partials, live updates over SSE, vanilla JS (no build step) |

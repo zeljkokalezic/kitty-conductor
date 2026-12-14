@@ -1,15 +1,21 @@
-"""Plan usage limits (Claude Code & Antigravity CLI).
+"""Plan usage limits (Claude Code, Antigravity CLI and Codex CLI).
 
 Two sources, newest wins:
-- CLI usage polls (`claude -p /usage` or `agy usage --json`), run every `limits.usage_poll_seconds`.
-- Stream-json log events (`rate_limit_event` for Claude; quota-exhausted `result` errors for Antigravity).
+- CLI usage polls (`claude -p /usage`, `agy usage --json`, or Codex's app server `account/rateLimits/read`),
+  run every `limits.usage_poll_seconds`.
+- Run log events (`rate_limit_event` for Claude; quota-exhausted `result` errors for Antigravity; usage-limit
+  `turn.failed` / `error` events for Codex).
 """
 
 from __future__ import annotations
 
 import json
+import os
+import queue
 import re
+import signal
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -56,7 +62,7 @@ class Usage:
     resets_at: float | None = None
     at: float = 0.0               # when the reading was taken
     run_id: int | None = None     # the run whose output carried it, if any
-    source: str = ""              # "usage command" | "agy usage" | "agy api key" | "run #N"
+    source: str = ""              # "usage command" | "agy usage" | "agy api key" | "codex usage" | "codex api key" | "codex plan" | "run #N"
     error: str | None = None      # last poll failure, shown on the pill
 
     @property
@@ -85,7 +91,47 @@ _AGY_QUOTA_ERR = re.compile(r"RESOURCE_EXHAUSTED|\b429\b|too many requests|quota
                             r"(?:rate|usage)\s+limit", re.I)
 
 
-def parse_event(ev: dict) -> Usage | None:
+# Codex's usage-limit message ends "... or try again at Dec 15th, 2026 2:00 AM." in the machine's local time,
+# or with the time alone ("... try again at 6:30 PM.") when the reset is later the same day.
+_CODEX_RETRY_AT = re.compile(r"try again at (?:(?P<mon>[A-Z][a-z]{2})[a-z]*\.? (?P<day>\d{1,2})(?:st|nd|rd|th)?,? "
+                             r"(?P<year>\d{4}),? )?(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>AM|PM)", re.I)
+
+
+def parse_codex_retry_at(msg: str, now: float | None = None) -> float | None:
+    m = _CODEX_RETRY_AT.search(msg or "")
+    if not m or (m["mon"] and m["mon"].title() not in _MONTHS):
+        return None
+    hour = int(m["h"]) % 12 + (12 if m["ap"].upper() == "PM" else 0)
+    try:
+        if m["mon"]:
+            return datetime(int(m["year"]), _MONTHS.index(m["mon"].title()) + 1, int(m["day"]), hour,
+                            int(m["m"])).timestamp()
+        base = datetime.fromtimestamp(time.time() if now is None else now)
+        at = base.replace(hour=hour, minute=int(m["m"]), second=0, microsecond=0)
+        return (at if at > base else at + timedelta(days=1)).timestamp()
+    except ValueError:
+        return None
+
+
+# Logins with no plan windows (API keys, a Codex plan that reports none): the agent counts as ready without a
+# usage reading, and only a quota error in a run log marks it limited.
+NO_WINDOW_SOURCES = {"agy api key", "codex api key", "codex plan"}
+CODEX_OK = Usage([], "allowed", None)   # parse_event: a Codex turn finished (any earlier error is over)
+
+
+def parse_event(ev: dict, now: float | None = None) -> Usage | None:
+    """`now`: when the event was written (a Codex reset given as a clock time alone is the next one after it)."""
+    t = ev.get("type")
+    if t in ("turn.failed", "error", "turn.completed", "turn.started"):  # Codex (`codex exec --json`)
+        if t == "turn.started":
+            return None
+        if t == "turn.completed":
+            return CODEX_OK
+        err = ev.get("error") if t == "turn.failed" else None
+        msg = str((err.get("message") if isinstance(err, dict) else err) or ev.get("message") or "")
+        if msg and not msg.lstrip().lower().startswith("reconnecting") and _AGY_QUOTA_ERR.search(msg):
+            return Usage([], "rejected", parse_codex_retry_at(msg, now))
+        return None
     if ev.get("event") == "result":
         r = ev.get("result") or {}
         err = r.get("error") or ""
@@ -115,16 +161,26 @@ def from_log(path: Path, tail_bytes: int = 2_000_000) -> Usage | None:
     except OSError:
         return None
     for line in reversed(text.splitlines()):
-        if '"rate_limit_event"' not in line and '"event":"result"' not in line and '"event": "result"' not in line:
+        codex = _CODEX_LIMIT_LINE.search(line)
+        if ('"rate_limit_event"' not in line and '"event":"result"' not in line and '"event": "result"' not in line
+                and not codex):
             continue
         try:
-            u = parse_event(json.loads(line))
+            ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        u = parse_event(ev, now=mtime) if isinstance(ev, dict) else None
+        if u is CODEX_OK:  # the turn finished: the agent can work, whatever earlier runs said
+            return Usage([], "allowed", None, at=mtime)
         if u:
             u.at = mtime
             return u
+        if codex and ev.get("type") in ("turn.started", "turn.failed"):
+            return None  # Codex decides per turn: this one ended (or was cut) without a quota error
     return None
+
+
+_CODEX_LIMIT_LINE = re.compile(r'"type":\s*"(?:turn\.failed|turn\.completed|turn\.started|error)"')
 
 
 _cache: dict[tuple[str, float], Usage | None] = {}
@@ -270,10 +326,139 @@ def poll_agy(binary: str, cwd: Path, timeout: int = 60, model: str | None = None
     return Usage(error=f"usage check: unrecognised output: {(err or proc.stdout)[:120]!r}", at=time.time())
 
 
+# ---- Codex: its app server's `account/rateLimits/read` ---------------------------------------------
+_CODEX_WINDOW_NAMES = {300: "five_hour", 10080: "seven_day"}
+
+
+def _codex_window_name(mins) -> str:
+    if mins in _CODEX_WINDOW_NAMES:
+        return _CODEX_WINDOW_NAMES[mins]
+    if not isinstance(mins, int) or mins <= 0:
+        return "window"
+    return f"{mins // 1440}d" if mins % 1440 == 0 else f"{mins // 60}h" if mins % 60 == 0 else f"{mins}m"
+
+
+def parse_codex_rate_limits(result: dict, now: float | None = None) -> Usage | None:
+    """Parse the app server's GetAccountRateLimitsResponse: the `codex` bucket (or the single-bucket view),
+    whose primary/secondary windows carry usedPercent (0..100), windowDurationMins and resetsAt (epoch s)."""
+    if not isinstance(result, dict):
+        return None
+    by_id = result.get("rateLimitsByLimitId")
+    snap = (by_id.get("codex") if isinstance(by_id, dict) else None) or result.get("rateLimits") or {}
+    if not isinstance(snap, dict):
+        return None
+    reached = bool(snap.get("rateLimitReachedType"))
+    wins: list[Window] = []
+    for key in ("primary", "secondary"):
+        w = snap.get(key)
+        if not isinstance(w, dict) or w.get("usedPercent") is None:
+            continue
+        try:
+            util = max(0.0, min(1.0, float(w["usedPercent"]) / 100))
+        except (TypeError, ValueError):
+            continue
+        status = "rejected" if util >= 1 else "allowed_warning" if util >= 0.8 else "allowed"
+        resets = w.get("resetsAt")
+        wins.append(Window(_codex_window_name(w.get("windowDurationMins")), util,
+                           float(resets) if isinstance(resets, (int, float)) else None, status))
+    if not wins:
+        return None
+    order = list(LABELS)
+    wins.sort(key=lambda w: order.index(w.name) if w.name in order else len(order))
+    # Limit reached but no window at 100% (rounding): the fullest window is the one that blocks, not the longest.
+    blocked = [w for w in wins if w.status == "rejected"] or ([max(wins, key=lambda w: w.utilization)] if reached
+                                                              else [])
+    return Usage(wins, "rejected" if blocked else "allowed",
+                 max((w.resets_at or 0) for w in blocked) or None if blocked else None,
+                 at=now or time.time(), source="codex usage")
+
+
+def _app_server_calls(binary: str, cwd: Path, calls: list[tuple[str, dict | None]], timeout: float) -> dict:
+    """Run `codex app-server` (JSON-RPC over stdio), make the calls in order, and return {method: response}.
+    A response is the message's `result` or `error` object. Stops at the deadline and kills the server."""
+    proc = subprocess.Popen([binary, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    lines: queue.Queue = queue.Queue()
+
+    def pump() -> None:
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    out: dict = {}
+    try:
+        msgs: list[dict] = [{"id": 0, "method": "initialize", "params": {"clientInfo": {
+            "name": "kitty_conductor", "title": "Kitty Conductor", "version": "0.1.0"}}}, {"method": "initialized"}]
+        ids = {}
+        for i, (method, params) in enumerate(calls, start=1):
+            msgs.append({"id": i, "method": method, **({"params": params} if params is not None else {})})
+            ids[i] = method
+        proc.stdin.write("".join(json.dumps(m) + "\n" for m in msgs))
+        proc.stdin.flush()
+        deadline = time.time() + timeout
+        while len(out) < len(ids):
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError(f"no answer from codex app-server within {timeout:.0f}s")
+            try:
+                line = lines.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") in ids:
+                out[ids[msg["id"]]] = msg.get("result") if "result" in msg else {"error": msg.get("error")}
+    finally:
+        try:  # the whole group: the app server may have started helpers (MCP servers) of its own
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return out
+
+
+def poll_codex(binary: str, cwd: Path, timeout: int = 60) -> Usage:
+    """Read Codex plan usage from its app server (`account/read`, then `account/rateLimits/read`)."""
+    try:
+        res = _app_server_calls(binary, cwd, [("account/read", {}), ("account/rateLimits/read", None)], timeout)
+        return _codex_usage(res)
+    except Exception as e:  # an app server answer of an unexpected shape must not stop the other agents' polls
+        return Usage(error=f"usage check failed: {e}"[:200], at=time.time())
+
+
+def _codex_usage(res: dict) -> Usage:
+    acct_res = res.get("account/read")
+    account = acct_res.get("account") if isinstance(acct_res, dict) else None
+    if isinstance(account, dict) and account.get("type") == "apiKey":
+        return Usage(at=time.time(), source="codex api key")
+    limits = res.get("account/rateLimits/read") or {}
+    u = parse_codex_rate_limits(limits)
+    if u:
+        return u
+    err = limits.get("error") if isinstance(limits, dict) else None
+    if (isinstance(account, dict) and "account/rateLimits/read" in res and isinstance(limits, dict)
+            and "error" not in limits):
+        return Usage(at=time.time(), source="codex plan")  # signed in, but the plan reports no limit windows
+    if isinstance(acct_res, dict) and "account" in acct_res and account is None:
+        return Usage(error="codex is not signed in (run `codex login`)", at=time.time())
+    detail = (err or {}).get("message") if isinstance(err, dict) else (json.dumps(limits)[:120] if limits else "")
+    return Usage(error=f"usage check: {detail or 'no answer from codex app-server'}"[:200], at=time.time())
+
+
 def poll(binary: str, cwd: Path, timeout: int = 60, kind: str = "claude", model: str | None = None) -> Usage:
-    """Poll plan usage for a Claude or Antigravity binary."""
+    """Poll plan usage for a Claude, Antigravity or Codex binary."""
     if kind == "agy":
         return poll_agy(binary, cwd, timeout=timeout, model=model)
+    if kind == "codex":
+        return poll_codex(binary, cwd, timeout=timeout)
     try:
         proc = subprocess.run([binary, "-p", "--output-format", "json", "--no-session-persistence"],
                               input="/usage", cwd=cwd, capture_output=True, text=True, timeout=timeout)

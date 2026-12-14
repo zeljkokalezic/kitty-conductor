@@ -1,0 +1,10 @@
+{"type":"thread.started","thread_id":"01a275eb-72cd-70c1-af1f-fa45e7b2c22b"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `fake-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'touch inside.txt && echo IN_OK; touch /r/outside2.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'touch inside.txt && echo IN_OK; touch /r/outside2.txt'","aggregated_output":"IN_OK\ntouch: cannot touch '/r/outside2.txt': Read-only file system\n","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'git add inside.txt && git commit -qm inside && echo COMMITTED'","aggregated_output":"","exit_code":null,"status":"declined"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc 'git add inside.txt && git commit -qm inside && echo COMMITTED'","aggregated_output":"COMMITTED\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_4","type":"file_change","changes":[{"path":"/w/src/app.py","kind":"update"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"WP01 implemented and moved to for_review."}}
+{"type":"turn.completed","usage":{"input_tokens":30,"cached_input_tokens":6,"cache_write_input_tokens":0,"output_tokens":15,"reasoning_output_tokens":3}}

@@ -3,7 +3,8 @@
 claude, claude-strata and claude-maya share ClaudeAdapter: claude-strata and claude-maya are wrappers
 that point Claude Code at a local model server (Strata app / Project Maya) and pass every argument through.
 Antigravity CLI (`agy`) uses AgyAdapter, translating permissions, sandbox paths, phase workflows, and
-stream-json events.
+stream-json events. OpenAI's Codex CLI (`codex`) uses CodexAdapter: `codex exec --json`, with the run's
+sandbox expressed as a Codex permission profile and its events read from Codex's JSONL stream.
 
 Everything framework-specific (what the agent is told, which commands it may run, how a phase's slash
 command is expanded for agy) comes from the project's spec framework backend (conductor/frameworks/); an
@@ -18,7 +19,9 @@ lanes, nudges, escalates and flags.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +98,17 @@ AGY_SHELL_NOTE = (
     "Command substitution like $(...) or backticks, arithmetic expansion $((...)), and brace expansion {a,b} "
     "are refused by the permission rules: run the inner command separately first and use its output. "
     "Only read files inside your working directories and the extra directories you were given. "
+)
+
+# Codex runs every shell command in its own sandbox instead of checking it against an allowlist.
+CODEX_SHELL_NOTE = (
+    "Run git in another directory with `git -C <path> ...`, never `cd <path> && git ...`. "
+    "Your shell commands run in Codex's sandbox: you can read files anywhere, but you can write only where this "
+    "run allows it (your working directory, the scratch directory, and any directory named below). "
+    "Git metadata (.git) and the conductor's own state stay read-only inside the sandbox, so "
+    "`git commit`, spec-kitty commands that record or commit, and `kitty-conductor` commands fail there with a "
+    "read-only error: rerun exactly that command with escalated permissions, and Codex reviews the request "
+    "automatically. Never push: pushes are blocked. "
 )
 
 # Read-only commands every role may run, whatever its configured allowlist: spec-kitty's own WP prompts tell
@@ -344,14 +358,235 @@ class AgyAdapter:
                       stdin, cwd, self._env(sb), display_prompt=prompt)
 
 
-def adapter_for(cfg: AgentCfg, perms: Permissions, framework=None) -> ClaudeAdapter | AgyAdapter:
-    """The agent's adapter for a project's spec framework (spec-kitty when none is given)."""
+def toml_str(value: str) -> str:
+    """A TOML basic string (for `codex -c key=value`): JSON's escapes are valid TOML ones; DEL must be escaped."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def toml_table(items: dict[str, str]) -> str:
+    return "{" + ", ".join(f"{toml_str(k)} = {toml_str(v)}" for k, v in items.items()) + "}"
+
+
+CODEX_PROFILE = "kitty-conductor"
+# The shared notes and prompts are written for agents with an allowlist and a Write tool; Codex has neither.
+_ALLOWLIST_NOTE = re.compile(r"Prefer simple commands: each part of a compound command \(;, &&, \|\) must be on the "
+                             r"allowlist, and commands that write through \$VARIABLES are refused\. ")
+
+
+def codex_wording(text: str) -> str:
+    return _ALLOWLIST_NOTE.sub("", text).replace("with the Write tool", "with a file edit")
+
+# Every `git push` the agent runs is rewritten to this URL scheme, which git has no helper for, so it fails.
+# (Codex has no per-run command rules; fetches are unaffected.)
+CODEX_NO_PUSH = "kitty-conductor-blocks-git-push://blocked/"
+
+
+def _sq(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _remote_urls(cwd: Path) -> tuple[list[str], list[str]]:
+    """The fetch URLs (remotes' and submodules') and the remotes' pushurls, as git config has them."""
+    try:
+        out = subprocess.run(["git", "-C", str(cwd), "config", "--get-regexp",
+                              r"^(remote\..*\.(url|pushurl)|submodule\..*\.url)$"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return [], []
+    urls: list[str] = []
+    push: list[str] = []
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        if value:
+            (push if key.endswith(".pushurl") else urls).append(value)
+    return urls, push
+
+
+def git_push_guard(base: dict[str, str], cwd: Path | None = None) -> dict[str, str]:
+    """GIT_CONFIG_PARAMETERS (git's own `-c` channel, added to what the environment already has) that make every
+    push fail: any URL, and each remote's own URL, is rewritten to CODEX_NO_PUSH. Git picks the longest
+    matching pushInsteadOf, so a rule for the full remote URL beats a user's shorter one; a remote with its own
+    pushurl ignores pushInsteadOf, so that pushurl is rewritten with insteadOf, a prefix rule that applies to
+    fetches too: left out when the pushurl is the start of a fetch URL, which it would block."""
+    urls, push = _remote_urls(cwd) if cwd else ([], [])
+    rules = [("pushinsteadof", "")] + [("pushinsteadof", u) for u in dict.fromkeys(urls)]
+    rules += [("insteadof", u) for u in dict.fromkeys(push) if not any(f.startswith(u) for f in urls)]
+    params = " ".join(f"{_sq(f'url.{CODEX_NO_PUSH}.{kind}')}={_sq(u)}" for kind, u in rules)
+    prev = (base.get("GIT_CONFIG_PARAMETERS") or "").strip()
+    return {"GIT_CONFIG_PARAMETERS": f"{prev} {params}" if prev else params}
+
+
+class CodexAdapter:
+    """Adapter for OpenAI's Codex CLI (`codex exec --json`).
+
+    Codex has no tool allowlist: every shell command runs in its sandbox. The run's sandbox becomes a Codex
+    permission profile: everything readable, writable only where the run may write (the worktree, for reviewers'
+    builds and tests too; the scratch dir; a reviewer's feedback dirs; mission docs stay read-only). Codex keeps .git read-only in every
+    writable root, so commits (and the spec-kitty commands that commit) ask for escalation, which Codex's own
+    automatic reviewer approves or refuses (approval_policy on-request, approvals_reviewer auto_review): there
+    is no human to ask. Network follows the conductor's policy.network_mode."""
+
+    def __init__(self, cfg: AgentCfg, perms: Permissions, framework=None, network: bool = True):
+        self.cfg = cfg
+        self.perms = perms
+        self.fw = framework or _default_framework()
+        self.network = network
+
+    @staticmethod
+    def _env(sb: Sandbox | None, guard: dict[str, str]) -> dict[str, str]:
+        return {**(ClaudeAdapter._env(sb) or {}), **guard}
+
+    def _writable(self, role: str, sb: Sandbox | None, cwd: Path) -> list[Path]:
+        dirs: list[Path] = [cwd]  # reviewers too: their builds and tests write output and caches there
+        if sb:
+            dirs += [sb.scratch, *sb.writable]
+            if role == "review":
+                dirs += self.fw.codex_review_write(sb)
+        out: list[Path] = []
+        for d in dirs:
+            if d not in out:
+                out.append(d)
+        return out
+
+    def _note(self, role: str, sb: Sandbox | None, cwd: Path) -> str:
+        note = codex_wording(self.fw.system_note(role, CODEX_SHELL_NOTE, SERVICE_BIN))
+        if sb:
+            note += f" Scratch directory for this run (read/write; use this literal path, not /tmp): {sb.scratch}"
+        writable = [d for d in self._writable(role, sb, cwd) if d != cwd and (not sb or d != sb.scratch)]
+        if writable:
+            note += " Other directories you may write: " + ", ".join(str(d) for d in writable) + "."
+        if role == "review":
+            note += (f" As the reviewer, run the builds and tests you need in your working directory ({cwd}), "
+                     "but don't edit the code under review: put what needs changing in your feedback.")
+        return note
+
+    def _config(self, role: str, sb: Sandbox | None, cwd: Path, guard: dict[str, str]) -> list[str]:
+        fs: dict[str, str] = {"/": "read"}
+        for d in self._writable(role, sb, cwd):
+            fs[str(d)] = "write"
+        if sb:  # mission docs change only through the framework's own commands (a reviewer's feedback dir aside)
+            for d in sb.read_only:
+                fs.setdefault(str(d), "read")
+        prof = f"permissions.{CODEX_PROFILE}"
+        args = ["-c", f"default_permissions={toml_str(CODEX_PROFILE)}",
+                "-c", f"{prof}.filesystem={toml_table(fs)}",
+                "-c", f"{prof}.network.enabled={'true' if self.network else 'false'}",
+                "-c", 'approval_policy="on-request"', "-c", 'approvals_reviewer="auto_review"',
+                "-c", f"developer_instructions={toml_str(self._note(role, sb, cwd))}"]
+        # Codex's shell_environment_policy can drop inherited variables (`inherit = "core"`, excludes): set the
+        # push guard explicitly too, so it reaches every command whatever the user's Codex config says.
+        for name, value in guard.items():
+            args += ["-c", f"shell_environment_policy.set.{name}={toml_str(value)}"]
+        return args
+
+    def start(self, role: str, prompt: str, cwd: Path, session_id: str | None, sb: Sandbox | None = None) -> Launch:
+        body = codex_wording(self.fw.expand_slash_command(prompt, cwd, agent="codex") if self.fw.is_phase(role)
+                             else prompt)
+        guard = git_push_guard(os.environ, cwd)
+        argv = [self.cfg.binary, "exec", "--json", "--cd", str(cwd), *self._config(role, sb, cwd, guard)]
+        if self.cfg.model:
+            argv += ["--model", self.cfg.model]
+        argv += [*self.cfg.extra_args, "-"]  # "-": the prompt comes on stdin
+        display = f"<conductor-instructions>\n{self._note(role, sb, cwd)}\n</conductor-instructions>\n\n{body}"
+        return Launch(argv, body, cwd, self._env(sb, guard), display_prompt=display)
+
+    def resume(self, role: str, prompt: str, cwd: Path, session_id: str, sb: Sandbox | None = None) -> Launch:
+        # The sandbox's -c options go before `resume` (codex exec applies them to the resumed session); `--json`
+        # and `--model` are options of `codex exec resume` itself (checked against Codex CLI 0.177).
+        guard = git_push_guard(os.environ, cwd)
+        argv = [self.cfg.binary, "exec", "--cd", str(cwd), *self._config(role, sb, cwd, guard), *self.cfg.extra_args,
+                "resume", "--json"]
+        if self.cfg.model:
+            argv += ["--model", self.cfg.model]
+        argv += [session_id, "-"]
+        prompt = codex_wording(prompt)
+        return Launch(argv, prompt, cwd, self._env(sb, guard), display_prompt=prompt)
+
+
+def adapter_for(cfg: AgentCfg, perms: Permissions, framework=None,
+                network: bool = True) -> ClaudeAdapter | AgyAdapter | CodexAdapter:
+    """The agent's adapter for a project's spec framework (spec-kitty when none is given). `network` is the
+    conductor's policy.network_mode, which only Codex's own sandbox enforces."""
+    if cfg.kind == "codex":
+        return CodexAdapter(cfg, perms, framework, network)
     return AgyAdapter(cfg, perms, framework) if cfg.kind == "agy" else ClaudeAdapter(cfg, perms, framework)
 
 
 USAGE_LIMIT = "usage_limit_reached"   # the result event's api_error when the plan limit cut a run off
 _AGY_QUOTA_ERR = re.compile(r"RESOURCE_EXHAUSTED|\b429\b|too many requests|quota.*(?:exceeded|exhausted|limit)|"
                             r"(?:rate|usage)\s+limit", re.I)
+# Codex: "You've hit your usage limit ...", "Quota exceeded. Check your plan ...", 429s once retries run out.
+_CODEX_QUOTA_ERR = _AGY_QUOTA_ERR
+_CODEX_LINE = re.compile(r'"type":\s*"(?:thread|turn|item)\.')
+CODEX_EVENT_TYPES = {"thread.started", "turn.started", "turn.completed", "turn.failed", "item.started",
+                     "item.updated", "item.completed", "error"}
+
+
+def _codex_error_text(ev: dict) -> str:
+    if ev.get("type") == "turn.failed":
+        err = ev.get("error")
+        return str((err or {}).get("message") or "") if isinstance(err, dict) else str(err or "")
+    return str(ev.get("message") or "")
+
+
+def _codex_transient(msg: str) -> bool:
+    """Codex reports its own stream retries as error events ("Reconnecting... 2/5"); the turn goes on."""
+    return msg.lstrip().lower().startswith("reconnecting")
+
+
+def parse_codex_result(lines: list[str]) -> dict | None:
+    """The outcome of a `codex exec --json` run from its log lines (oldest first); None if none are Codex's."""
+    out: dict = {}
+    seen = False
+    text = ""
+    tokens: dict = {}
+    last_end: str | None = None    # "completed" | "failed"
+    errors: list[str] = []         # fatal error messages since the last turn started
+    fail_msg = ""                  # the turn.failed message, which names what ended the turn
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict) or ev.get("type") not in CODEX_EVENT_TYPES:
+            continue
+        t = ev["type"]
+        seen = True
+        if t == "thread.started" and ev.get("thread_id"):
+            out["session_id"] = str(ev["thread_id"])
+        elif t == "turn.started":
+            last_end, errors, text, fail_msg = None, [], "", ""
+        elif t == "item.completed":
+            item = ev.get("item") or {}
+            if item.get("type") == "agent_message" and str(item.get("text") or "").strip():
+                text = str(item["text"])
+        elif t == "turn.completed":
+            last_end, tokens = "completed", ev.get("usage") or {}
+        elif t == "turn.failed":
+            last_end = "failed"
+            fail_msg = _codex_error_text(ev) or "turn failed"
+            errors.append(fail_msg)
+        elif t == "error":
+            msg = _codex_error_text(ev)
+            if msg and not _codex_transient(msg):
+                errors.append(msg)
+    if not seen:
+        return None
+    failed = last_end == "failed" or (last_end is None and bool(errors))
+    out["cost_usd"] = None
+    if last_end is not None or errors:
+        out["is_error"] = failed
+    err = "\n".join(dict.fromkeys(errors))  # Codex repeats the final error in turn.failed
+    # Like usage.from_log: a failed turn is a quota cut only if its turn.failed says so (an earlier error in the
+    # turn may have been retried past); a run killed mid-turn goes by its last error.
+    quota_text = fail_msg if last_end == "failed" else (errors[-1] if errors else "")
+    if failed and _CODEX_QUOTA_ERR.search(quota_text):
+        out["api_error"] = USAGE_LIMIT
+    out["text"] = text
+    out["summary"] = (text if not failed else (err or text) or "turn failed")[:4000]
+    if tokens:
+        out["tokens"] = tokens
+    return out
 
 
 def parse_session_id(log_path: Path) -> str | None:
@@ -374,6 +609,8 @@ def parse_session_id(log_path: Path) -> str | None:
             return str(ev["result"]["conversation_id"])
         if ev.get("type") == "system" and ev.get("session_id"):
             return str(ev["session_id"])
+        if ev.get("type") == "thread.started" and ev.get("thread_id"):
+            return str(ev["thread_id"])
     return None
 
 
@@ -387,6 +624,14 @@ def parse_result(log_path: Path) -> dict:
         size = fh.tell()
         fh.seek(max(0, size - 512_000))
         tail = fh.read().decode("utf-8", "replace")
+    if _CODEX_LINE.search(tail):
+        codex = parse_codex_result(tail.splitlines())
+        if codex is not None:
+            if "session_id" not in codex:
+                sid = parse_session_id(log_path)
+                if sid:
+                    codex["session_id"] = sid
+            return codex
     init_sid: str | None = None
     for line in reversed(tail.splitlines()):
         try:
@@ -460,6 +705,56 @@ def _render_claude_event(ev: dict) -> dict | None:
     return None
 
 
+def _codex_tokens(usage: dict) -> str:
+    parts = []
+    for key, label in (("input_tokens", "in"), ("cached_input_tokens", "cached"), ("output_tokens", "out"),
+                       ("reasoning_output_tokens", "reasoning")):
+        if usage.get(key):
+            parts.append(f"{label} {usage[key]}")
+    return " · ".join(parts)
+
+
+def _render_codex_event(ev: dict) -> list[dict]:
+    """One `codex exec --json` event as transcript items (empty for events the transcript skips)."""
+    t = ev.get("type")
+    if t == "thread.started":
+        return [{"kind": "system", "text": f"session {ev.get('thread_id')}"}]
+    if t == "item.completed":
+        item = ev.get("item") or {}
+        it = item.get("type")
+        if it == "agent_message" and str(item.get("text") or "").strip():
+            return [{"kind": "text", "text": str(item["text"])}]
+        if it == "command_execution":
+            items = [{"kind": "tool", "text": f"shell: {item.get('command') or ''}"}]
+            output = str(item.get("aggregated_output") or "")
+            code = item.get("exit_code")
+            status = item.get("status")
+            failed = status in ("failed", "declined") or (code not in (None, 0))
+            if output or failed:
+                tail = (f"\n[exit {code}]" if code is not None else f"\n[{status}]") if failed else ""
+                items.append({"kind": "error" if failed else "result", "text": (output[:1500] + tail).strip()})
+            return items
+        if it == "file_change":
+            paths = ", ".join(f"{c.get('kind', 'update')} {c.get('path')}" for c in item.get("changes") or []
+                              if isinstance(c, dict))
+            return [{"kind": "tool", "text": f"edit: {paths or json.dumps(item)[:300]}"}]
+        if it == "mcp_tool_call":
+            return [{"kind": "tool", "text": f"mcp {item.get('server')}.{item.get('tool')}"}]
+        if it == "web_search":
+            return [{"kind": "tool", "text": f"web search: {item.get('query') or ''}"}]
+        if it == "error" and item.get("message"):
+            return [{"kind": "error", "text": str(item["message"])[:1500]}]
+        return []
+    if t == "turn.completed":
+        meta = _codex_tokens(ev.get("usage") or {})
+        return [{"kind": "final", "text": "[turn completed]" + (f" · {meta}" if meta else "")}]
+    if t == "turn.failed":
+        return [{"kind": "final", "text": f"[turn failed]\n{_codex_error_text(ev)}"}]
+    if t == "error":
+        return [{"kind": "error", "text": _codex_error_text(ev)[:1500]}]
+    return []
+
+
 class StreamRenderer:
     """Stateful stream-json line renderer: coalesces Antigravity text_delta chunks per step_index."""
 
@@ -480,6 +775,8 @@ class StreamRenderer:
             ev = json.loads(line)
         except json.JSONDecodeError:
             return [{"kind": "raw", "text": line.rstrip()}] if line.strip() else []
+        if ev.get("type") in CODEX_EVENT_TYPES:
+            return _render_codex_event(ev)
         if "type" in ev:
             item = _render_claude_event(ev)
             return [item] if item else []
@@ -545,6 +842,9 @@ def render_event(line: str) -> dict | None:
         ev = json.loads(line)
     except json.JSONDecodeError:
         return {"kind": "raw", "text": line.rstrip()} if line.strip() else None
+    if ev.get("type") in CODEX_EVENT_TYPES:
+        items = _render_codex_event(ev)
+        return None if not items else items[0] if len(items) == 1 else {"kind": "multi", "items": items}
     if "type" in ev:
         return _render_claude_event(ev)
     if ev.get("event") == "step_update":

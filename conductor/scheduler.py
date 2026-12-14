@@ -324,6 +324,20 @@ def decide(snap: Snapshot, latest: dict[str, Run | None], nudges: dict[str, int]
     return actions
 
 
+# How long an agent without plan windows (API-key sign-in) counts as limited after a quota error that names
+# no reset time; a held run then resumes, and a new quota error starts the wait again.
+API_KEY_QUOTA_BACKOFF = 15 * 60
+
+
+def _until(at: float | None) -> str:
+    """A reset time for a health message: the clock time today, with the date on another day."""
+    if not at:
+        return "reset"
+    when = time.localtime(at)
+    same_day = time.strftime("%Y%m%d", when) == time.strftime("%Y%m%d", time.localtime())
+    return time.strftime("%H:%M" if same_day else "%b %d %H:%M", when)
+
+
 class Scheduler:
     def __init__(self, cfg: Config, cfg_path: Path, state: State, kitty: Kitty, runner: Runner):
         self.cfg = cfg
@@ -397,7 +411,8 @@ class Scheduler:
 
     def adapter(self, agent: str, project: str | None = None):
         return adapter_for(self.cfg.agents[agent], self.cfg.permissions,
-                           self.fw(project) if project is not None else self._sk)
+                           self.fw(project) if project is not None else self._sk,
+                           network=self.cfg.policy.network_mode == "enabled")
 
     def _fallbacks(self) -> dict[str, str]:
         healthy = {a: h.ok for a, h in self.health.items()}
@@ -518,8 +533,16 @@ class Scheduler:
             logs = [(r.id, Path(r.log_path)) for r in recent if r.agent == name and r.log_path][:8]
             from_runs = await asyncio.to_thread(usage.latest, logs)
             polled = self._polled.get((acfg.kind, acfg.binary, acfg.model or "")) or self._polled.get(acfg.binary)
-            if polled and polled.source == "agy api key" and not polled.error:
-                usage_now[name] = polled
+            if polled and polled.source in usage.NO_WINDOW_SOURCES:  # (a failed poll keeps the source)
+                # No plan windows to poll, but a run can still be cut off by the key's quota: count the agent
+                # limited until the time the error names, or for a while when it names none.
+                until = (from_runs.resets_at or from_runs.at + API_KEY_QUOTA_BACKOFF
+                         if from_runs and from_runs.status == "rejected" else 0)
+                usage_now[name] = (usage.Usage(polled.windows, "rejected", until, from_runs.at, from_runs.run_id,
+                                               from_runs.source)
+                                   if until > time.time() else polled)
+                if until > time.time() and hl[name].ok:
+                    hl[name] = health.Health(False, f"usage limit reached until {_until(until)}")
                 continue
             if from_runs and from_runs.status == "rejected" and (not polled or from_runs.at >= polled.at):
                 u = usage.Usage(polled.windows if polled else from_runs.windows, "rejected",
@@ -543,8 +566,7 @@ class Scheduler:
                     hl[name] = health.Health(False, "waiting for a fresh usage reading")
                     continue
                 if u.limited and hl[name].ok:
-                    until = time.strftime("%H:%M", time.localtime(u.resets_at)) if u.resets_at else "reset"
-                    hl[name] = health.Health(False, f"usage limit reached until {until}")
+                    hl[name] = health.Health(False, f"usage limit reached until {_until(u.resets_at)}")
         self.health, self.usage = hl, usage_now
         # Agents out of quota now: their ended runs are held (not flagged) until the window resets.
         self.limited = {name for name, u in self.usage.items() if u is not None and u.limited}
@@ -560,9 +582,13 @@ class Scheduler:
                 key = (kind, binary, model)
                 prev = self._polled.get(key)
                 u = await asyncio.to_thread(usage.poll, binary, self.cfg.data_dir, kind=kind, model=model or None)
-                if not u.windows and u.source != "agy api key" and prev and prev.windows:
+                if not u.windows and u.source not in usage.NO_WINDOW_SOURCES and prev and prev.windows:
                     # keep the last good reading, show the error
                     u = usage.Usage(prev.windows, prev.status, prev.resets_at, prev.at, None, prev.source, u.error)
+                elif (u.error and not u.windows and not u.source and prev and not prev.error
+                      and prev.source in usage.NO_WINDOW_SOURCES):
+                    # a login with no plan windows stays ready through a failed check (the app server timing out)
+                    u = usage.Usage([], prev.status, prev.resets_at, prev.at, None, prev.source, u.error)
                 self._polled[key] = u
             await self.refresh_health()
             await self.bump()
