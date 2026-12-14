@@ -79,3 +79,17 @@ def check_spec_kitty(binary: str) -> Health:
         fix = "pipx inject spec-kitty-cli pytest" if "/pipx/" in py else f"{py} -m pip install pytest"
         return Health(False, f"pytest missing from spec-kitty's Python, so `spec-kitty review` can't run: {fix}")
     return Health(True, "ready")
+
+
+def check_openspec(binary: str) -> Health:
+    """The OpenSpec CLI is installed and answers `--version` (the conductor reads its JSON output)."""
+    if not shutil.which(binary):
+        return Health(False, f"{binary} not found on PATH (npm install -g @fission-ai/openspec)")
+    try:
+        r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return Health(False, f"{binary} --version failed: {e}")
+    if r.returncode != 0:
+        return Health(False, f"{binary} --version failed: {(r.stderr or r.stdout).strip()[:200]}")
+    return Health(True, f"ready ({r.stdout.strip() or 'version unknown'})")

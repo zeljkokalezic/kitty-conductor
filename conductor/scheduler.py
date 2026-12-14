@@ -8,6 +8,10 @@ Agents work the native spec-kitty way (see agents.py):
 The conductor decides who works on what and when, watches the lanes after each run, nudges a session
 that ended without handing the WP on, and flags or blocks what needs a human. Its own lane changes
 (block, unblock, the for_review fallback) go through `spec-kitty orchestrator-api`.
+
+A project can also be an OpenSpec project: everything framework-specific is behind `self.fw(project)`
+(conductor/frameworks/). OpenSpec work packages run the same loop, with lanes the conductor keeps itself and
+agents handing them on through `kitty-conductor wp submit|approve|reject|block` (see `wp_command`).
 """
 
 from __future__ import annotations
@@ -23,16 +27,11 @@ from pathlib import Path
 
 from . import health, usage
 from . import pipeline as pl
-from .agents import (
-    CHAT_PROMPT,
-    FINISH,
-    NUDGE_PROMPT,
-    SERVICE_BIN,
-    Sandbox,
-    adapter_for,
-    parse_session_id,
-)
+from .agents import SERVICE_BIN, Sandbox, adapter_for, parse_session_id
 from .config import Config
+from .frameworks import FrameworkError
+from .frameworks.openspec import OpenSpecFramework
+from .frameworks.spec_kitty import SpecKittyFramework
 from .kitty import Kitty, KittyError
 from .runner import Runner
 from .services import Services
@@ -340,7 +339,21 @@ class Scheduler:
         self._missions_at = 0.0
         self.health: dict[str, health.Health] = {}
         self.spec_kitty_health = health.Health(True, "not checked yet")  # spec-kitty's own install
+        self.framework_health: dict[str, health.Health] = {}            # each framework in use: its CLI
         self._sk_checked = 0.0
+        # The spec framework backend per project. spec-kitty's wraps `kitty` itself, so the scheduler's own
+        # spec-kitty calls and the backend's see the same object.
+        self._sk = SpecKittyFramework(kitty)
+        self.frameworks: dict[str, object] = {}
+        openspec = None
+        for p in cfg.projects:
+            if p.framework == "openspec":
+                openspec = openspec or OpenSpecFramework(
+                    cfg.openspec, state, cfg.data_dir,
+                    {q.name: q.openspec_split_threshold for q in cfg.projects})
+                self.frameworks[p.name] = openspec
+            else:
+                self.frameworks[p.name] = self._sk
         self._heartbeat_at = 0.0
         self.usage: dict[str, usage.Usage] = {}   # Claude plan limits per agent (newest of poll / run logs)
         self._polled: dict[str, usage.Usage] = {}  # by binary: the last `claude -p /usage` reading
@@ -363,8 +376,28 @@ class Scheduler:
     def project_path(self, project: str) -> Path:
         return self.cfg.project(project).path
 
-    def adapter(self, agent: str):
-        return adapter_for(self.cfg.agents[agent], self.cfg.permissions)
+    def fw(self, project: str):
+        """The project's spec framework backend (spec-kitty for a project the config doesn't list)."""
+        return self.frameworks.get(project, self._sk)
+
+    def spec(self, project: str):
+        return self.fw(project).pipeline_spec()
+
+    def is_phase(self, project: str, key: str) -> bool:
+        return self.fw(project).is_phase(key)
+
+    def _phase_busy(self, project: str, active: list[Run] | None = None) -> bool:
+        """Phases share the main checkout (and its git commits): one phase run at a time per project. The
+        conductor's own merge (an auto phase, not a run) counts too."""
+        spec = self.spec(project)
+        if any(p == project and getattr(spec.phase(ph), "auto", False) for p, _m, ph in self.dispatching):
+            return True
+        runs = self.state.runs(active=True) if active is None else active
+        return any(r.project == project and self.is_phase(project, r.role) for r in runs)
+
+    def adapter(self, agent: str, project: str | None = None):
+        return adapter_for(self.cfg.agents[agent], self.cfg.permissions,
+                           self.fw(project) if project is not None else self._sk)
 
     def _fallbacks(self) -> dict[str, str]:
         healthy = {a: h.ok for a, h in self.health.items()}
@@ -387,11 +420,20 @@ class Scheduler:
         # Files the human attached to a message for this WP (or phase): readable, never writable.
         uploads = self.cfg.data_dir / "uploads" / project / mission / key if key else None
         extra = [uploads] if uploads and uploads.is_dir() else []
-        if role in pl.PHASE_ROLES:  # phases write kitty-specs/ (through spec-kitty) from the project root
+        fw = self.fw(project)
+        records = self.reviews_dir / project / mission
+        if fw.is_phase(role):  # phases write their mission docs (through the framework) from the project root
             # Close-out phases audit the whole mission, including review cycles the conductor kept outside it.
-            records = self.reviews_dir / project / mission
-            return Sandbox(read_only=[*extra, *([records] if role in pl.CLOSEOUT and records.is_dir() else [])],
+            closeout = fw.pipeline_spec().closeout
+            return Sandbox(read_only=[*extra, *([records] if role in closeout and records.is_dir() else [])],
                            scratch=scratch)
+        if fw.name == "openspec":  # tasks.md lives in the worktree; review cycles in the conductor's records
+            read = [*extra, *([records] if records.is_dir() else [])]
+            if role == "review":
+                pending = fw.feedback_file(self.project_path(project), mission, key or "WP").parent
+                pending.mkdir(parents=True, exist_ok=True)
+                return Sandbox(read_only=read, scratch=scratch, writable=[pending])
+            return Sandbox(read_only=read, scratch=scratch)
         return Sandbox(read_only=[*extra, self.kitty.mission_dir(self.project_path(project), mission)],
                        scratch=scratch)
 
@@ -425,39 +467,28 @@ class Scheduler:
             return
         for p in self.cfg.projects:
             try:
-                self.missions[p.name] = await asyncio.to_thread(self.kitty.missions, p.path)
+                self.missions[p.name] = await asyncio.to_thread(self.fw(p.name).missions, p.path)
             except Exception as e:  # keep the last good list
                 log.warning("mission list for %s failed: %s", p.name, e)
         self._missions_at = time.time()
 
     def _load_snapshot(self, project: str, mission: str) -> Snapshot:
         path = self.project_path(project)
-        mtime = self.kitty.events_mtime(path, mission)
+        fw = self.fw(project)
+        mtime = fw.events_mtime(path, mission)
         try:
-            data = self.kitty.mission_state(path, mission)
-        except KittyError as e:
+            states, summary = fw.mission_state(path, mission)
+        except FrameworkError as e:
             return Snapshot(project, mission, [], {}, mtime, error=str(e))
-        titles = self.kitty.wp_titles(path, mission)
-        cycles = self.kitty.review_cycles(path, mission)
-        lanes = self.kitty.lane_map(path, mission)
         forgiven = self.state.forgiven(project, mission)
-        lane_of = {w["wp_id"]: w["lane"] for w in data["work_packages"]}
-        wps = []
-        for w in data["work_packages"]:
-            deps = w.get("dependencies") or []
-            wps.append(WPInfo(
-                wp_id=w["wp_id"], lane=w["lane"], deps=deps, title=titles.get(w["wp_id"], ""),
-                cycles=cycles.get(w["wp_id"], 0), forgiven=forgiven.get(w["wp_id"], 0),
-                lane_id=lanes.get(w["wp_id"]),
-                # Same rule as `orchestrator-api list-ready`: planned and every dependency approved/done.
-                ready=w["lane"] == "planned" and all(lane_of.get(d) in ("approved", "done") for d in deps),
-            ))
-        return Snapshot(project, mission, wps, data.get("summary") or {}, mtime)
+        wps = [WPInfo(wp_id=w.wp_id, lane=w.lane, deps=list(w.deps), title=w.title, cycles=w.cycles,
+                      forgiven=forgiven.get(w.wp_id, 0), lane_id=w.lane_id, ready=w.ready) for w in states]
+        return Snapshot(project, mission, wps, summary, mtime)
 
     async def snapshot(self, project: str, mission: str) -> Snapshot:
         key = (project, mission)
         snap = self.snapshots.get(key)
-        mtime = self.kitty.events_mtime(self.project_path(project), mission)
+        mtime = self.fw(project).events_mtime(self.project_path(project), mission)
         if snap is None or key in self._stale or snap.events_mtime != mtime or time.time() - snap.fetched_at > 120:
             self._stale.discard(key)
             snap = await asyncio.to_thread(self._load_snapshot, project, mission)
@@ -467,7 +498,14 @@ class Scheduler:
     async def refresh_health(self) -> None:
         if time.time() - self._sk_checked > 300:  # cheap, but it starts a Python: every 5 minutes is plenty
             self._sk_checked = time.time()
-            self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
+            in_use = self.cfg.frameworks_in_use()
+            fh: dict[str, health.Health] = {}
+            if "spec-kitty" in in_use:
+                self.spec_kitty_health = fh["spec-kitty"] = await asyncio.to_thread(health.check_spec_kitty,
+                                                                                    self.cfg.spec_kitty)
+            if "openspec" in in_use:
+                fh["openspec"] = await asyncio.to_thread(health.check_openspec, self.cfg.openspec)
+            self.framework_health = fh
         results = await asyncio.gather(*(asyncio.to_thread(health.check, a) for a in self.cfg.agents.values()))
         # Built locally and published once: the usage task and the tick both call this, and a reader must never
         # see the fresh probe results (limited agent "ok") before the usage overrides are applied.
@@ -591,18 +629,18 @@ class Scheduler:
 
     async def _log_ended(self, r: Run) -> None:
         """Record where the run left the WP: the lane is the agent's real outcome."""
-        if r.role in pl.PHASE_ROLES:
+        fw = self.fw(r.project)
+        if fw.is_phase(r.role):
             cost = f", ${r.cost_usd:.2f}" if r.cost_usd else ""
             what = "replied" if r.kind == "chat" else r.status
-            self.state.log(f"{pl.LABELS[r.role]} run {r.id} by {r.agent} {what}{cost}",
+            self.state.log(f"{fw.pipeline_spec().labels.get(r.role, r.role)} run {r.id} by {r.agent} {what}{cost}",
                            level="info" if r.status == "succeeded" else "warn",
                            project=r.project, mission=r.mission, wp=r.wp)
             self.invalidate(r.project, r.mission)
             return
         try:
-            data = await asyncio.to_thread(self.kitty.mission_state, self.project_path(r.project), r.mission)
-            lane = next((w["lane"] for w in data["work_packages"] if w["wp_id"] == r.wp), "?")
-        except KittyError:
+            lane = await asyncio.to_thread(fw.wp_lane, self.project_path(r.project), r.mission, r.wp) or "?"
+        except FrameworkError:
             lane = "?"
         out = run_outcome(r.role, lane)
         self.state.update_run(r.id, outcome=out)
@@ -643,7 +681,8 @@ class Scheduler:
         elif act.kind == "dispatch":
             if pl.phase_stale(act.phase, view["status"]):
                 why = ("plan.md changed after the tasks were finalized" if act.phase == "tasks"
-                       else "plan.md or tasks.md changed since the last analysis report")
+                       else "plan.md or tasks.md changed since the last analysis report" if act.phase == "analyze"
+                       else f"{act.phase}'s inputs changed since it last ran")
                 self.state.log(f"{why}: re-running {act.phase}", level="info",
                                project=project, mission=mission, wp=act.phase)
             await self.dispatch_phase(project, mission, act.phase)
@@ -661,15 +700,28 @@ class Scheduler:
             key = (project, mission, act.reason)
             if key not in self._gates_logged:
                 self._gates_logged.add(key)
-                self.state.log(f"waiting for you: {pl.gate_label(act.reason)}", level="warn",
+                self.state.log(f"waiting for you: {pl.gate_label(act.reason, self.spec(project))}", level="warn",
                                project=project, mission=mission, wp=act.phase)
         elif act.kind == "complete":
             self.state.set_autopilot(project, mission, False, "done")
-            self.state.log("mission done: every phase through the retrospective is complete; autopilot off",
-                           project=project, mission=mission)
+            last = self.spec(project).ids[-1]
+            self.state.log(f"mission done: every phase through {self.spec(project).labels[last].lower()} is "
+                           "complete; autopilot off", project=project, mission=mission)
 
-    async def mission_status(self, project: str, mission: str) -> pl.MissionStatus:
+    def _unconfirmed(self, project: str, mission: str, phases) -> set[str]:
+        """Phases whose last conductor run didn't confirm completion (no `PHASE COMPLETE`)."""
+        return {ph for ph in phases if (r := self.state.current_run(project, mission, ph)) is not None
+                and pl.COMPLETE_MARKER not in (r.summary or "")}
+
+    async def mission_status(self, project: str, mission: str):
+        """spec-kitty: its MissionStatus; any other framework: the backend's PhaseProgress."""
+        fw = self.fw(project)
         path = self.project_path(project)
+        if fw.name != "spec-kitty":
+            snap = await self.snapshot(project, mission)
+            lanes = [] if snap.error else [w.lane for w in snap.wps]
+            unconfirmed = self._unconfirmed(project, mission, fw.pipeline_spec().confirmed)
+            return await asyncio.to_thread(fw.phase_progress, path, mission, lanes, unconfirmed)
         mdir = self.kitty.mission_dir(path, mission)
         if not mdir.is_dir():
             return pl.MissionStatus()
@@ -693,34 +745,35 @@ class Scheduler:
             review_report=self.kitty.review_report(path, mission).exists(),
             retrospective=self.kitty.retrospective(path, mission) is not None,
             open_decisions=self.kitty.decisions(path, mission),
-            unconfirmed={ph for ph in pl.CONFIRMED
-                         if (r := self.state.current_run(project, mission, ph)) is not None
-                         and pl.COMPLETE_MARKER not in (r.summary or "")})
+            unconfirmed=self._unconfirmed(project, mission, pl.CONFIRMED))
 
     async def pipeline(self, project: str, mission: str) -> dict:
         """Where the mission is and what it needs next (pure decision in pipeline.next_phase)."""
         st = await self.mission_status(project, mission)
-        latest = {ph: self.state.current_run(project, mission, ph) for ph in pl.PHASE_ROLES}
+        sp = self.spec(project)
+        roles = sp.phase_roles
+        latest = {ph: self.state.current_run(project, mission, ph) for ph in roles}
         # A WP run still finishing (e.g. a reviewer writing its summary after `move-task --to approved`) also
         # counts as work in progress: never start accept underneath it.
         wp_busy = next((r for r in self.state.runs(project=project, mission=mission, active=True)
-                        if r.role not in pl.PHASE_ROLES), None)
+                        if r.role not in roles), None)
         if wp_busy:
             latest["build"] = wp_busy
         flags = self.state.flags(project, mission)
         # A flag on a phase whose artifact has since appeared (and was confirmed) is stale: the question it
         # raised is answered. Unconfirmed phases keep theirs: that flag is about the phase being "done" early.
-        for ph in [k for k in flags if k in pl.PHASE_ROLES]:
+        for ph in [k for k in flags if k in roles]:
             if pl.phase_done(ph, st) and ph not in st.unconfirmed and not (latest.get(ph) and latest[ph].active):
                 self.state.clear_flag(project, mission, ph)
                 del flags[ph]
-        pflags = {k: v for k, v in flags.items() if k in pl.PHASE_ROLES}
-        pflags.update({ph: {} for p, m, ph in self.dispatching if (p, m) == (project, mission) and ph in pl.PHASE_ROLES})
+        pflags = {k: v for k, v in flags.items() if k in roles}
+        pflags.update({ph: {} for p, m, ph in self.dispatching if (p, m) == (project, mission) and ph in roles})
         approvals = self.state.approvals(project, mission)
-        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags, self.limited, fallbacks=self._fallbacks())
-        cur = pl.current_phase(st)
+        act = pl.next_phase(st, approvals, self.cfg.gates, latest, pflags, self.limited, fallbacks=self._fallbacks(),
+                            spec=sp)
+        cur = pl.current_phase(st, sp)
         phases = []
-        for ph in pl.PHASES:
+        for ph in sp.ids:
             run = latest.get(ph)
             done = pl.phase_done(ph, st)
             state = ("done" if done else
@@ -728,8 +781,8 @@ class Scheduler:
                      "gate" if act.kind == "gate" and act.phase == ph else
                      "waiting" if ph in pflags or (act.kind == "flag" and act.phase == ph) else
                      "pending")
-            phases.append({"phase": ph, "label": pl.LABELS[ph], "state": state, "current": ph == cur,
-                           "run": run, "flag": pflags.get(ph)})
+            phases.append({"phase": ph, "label": sp.labels[ph], "state": state, "current": ph == cur,
+                           "run": run, "flag": pflags.get(ph), "auto": ph in sp.auto_phases})
         view = {"status": st, "action": act, "phases": phases, "current": cur, "approvals": approvals,
                 "gate": act.reason if act.kind == "gate" else None}
         self.pipeline_view[(project, mission)] = view
@@ -739,13 +792,13 @@ class Scheduler:
         key = (project, mission)
         hit = self._dry_runs.get(key)
         if not hit or time.time() - hit[0] > max_age:
-            text = await asyncio.to_thread(self.kitty.merge_dry_run, self.project_path(project), mission)
+            text = await asyncio.to_thread(self.fw(project).merge_dry_run, self.project_path(project), mission)
             self._dry_runs[key] = hit = (time.time(), text)
         return hit[1]
 
     async def approve(self, project: str, mission: str, gate: str) -> None:
         self.state.approve(project, mission, gate)
-        self.state.log(f"you approved: {pl.gate_label(gate)}", project=project, mission=mission,
+        self.state.log(f"you approved: {pl.gate_label(gate, self.spec(project))}", project=project, mission=mission,
                        wp=gate.split(":", 1)[1])
         await self.bump()
 
@@ -797,13 +850,18 @@ class Scheduler:
 
     # ---- mission phases ------------------------------------------------------
     async def dispatch_phase(self, project: str, mission: str, phase: str, brief: str = "") -> int | None:
-        """Run a phase's own spec-kitty command in a fresh agent session in the project root."""
+        """Run a phase's own framework command in a fresh agent session in the project root. A phase the
+        conductor performs itself (OpenSpec's merge) runs here instead; it returns None (see run_auto_phase)."""
         key = (project, mission, phase)
         if key in self.dispatching:
             return None
+        fw = self.fw(project)
+        if phase in fw.pipeline_spec().auto_phases:
+            await self.run_auto_phase(project, mission, phase)
+            return None
         # Cheap checks first: autopilot retries this every tick while the agent is busy or unhealthy.
         active = self.state.runs(active=True)
-        if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
+        if self._phase_busy(project, active):
             return None  # phases share the main checkout (and its git commits): one at a time per project
         primary = self.cfg.routing.for_phase(phase)
         agent = self._pick_agent(primary)
@@ -813,9 +871,8 @@ class Scheduler:
         self.dispatching.add(key)
         try:
             # Without Python sources the agent skips `spec-kitty review`, so its pytest check doesn't apply.
-            python = phase != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
-                                                                          self.project_path(project))
-            needs_review_cmd = phase == "mission-review" and python
+            python = phase != "mission-review" or await asyncio.to_thread(fw.has_python, self.project_path(project))
+            needs_review_cmd = fw.name == "spec-kitty" and phase == "mission-review" and python
             if needs_review_cmd and not self.spec_kitty_health.ok:  # recheck now: Retry after the fix works
                 self._sk_checked = time.time()
                 self.spec_kitty_health = await asyncio.to_thread(health.check_spec_kitty, self.cfg.spec_kitty)
@@ -823,17 +880,44 @@ class Scheduler:
                 # The agent would only hit the same refusal and fall back to a hand-written review.
                 self.flag(project, mission, phase, f"spec-kitty: {self.spec_kitty_health.detail}, then Retry")
                 return None
-            if any(r.project == project and r.role in pl.PHASE_ROLES for r in self.state.runs(active=True)):
+            if self._phase_busy(project):
                 return None  # another phase started while we were checking
-            prompt = pl.phase_prompt(phase, mission, brief, python)
+            prompt = fw.phase_prompt(self.project_path(project), mission, phase, brief, python)
             self.state.clear_flag(project, mission, phase)
             if agent != primary:
-                self.state.log(f"fallback: {primary} at usage limit → dispatching {pl.LABELS[phase]} to {agent}",
+                label = fw.pipeline_spec().labels.get(phase, phase)
+                self.state.log(f"fallback: {primary} at usage limit → dispatching {label} to {agent}",
                                level="info", project=project, mission=mission, wp=phase)
             return self._start_run(project, mission, phase, phase, "primary", agent, self.project_path(project),
                                    prompt, {"phase": phase})
         finally:
             self.dispatching.discard(key)
+
+    async def run_auto_phase(self, project: str, mission: str, phase: str) -> str | None:
+        """A phase the conductor performs itself, without an agent: OpenSpec's merge (local `git merge --no-ff`
+        of the change branch, worktree and branch removed, never pushed). Refusals become a flag on the phase;
+        Retry (or Start) runs it again. Returns what was done, or None."""
+        key = (project, mission, phase)
+        fw = self.fw(project)
+        if key in self.dispatching or phase != "merge" or not hasattr(fw, "merge"):
+            return None
+        if self._phase_busy(project) or self.state.runs(project=project, mission=mission, active=True):
+            return None  # never merge (and remove the worktree) under an agent that is still working
+        self.dispatching.add(key)
+        try:
+            async with self._write_lock:
+                text = await asyncio.to_thread(fw.merge, self.project_path(project), mission, ACTOR)
+        except FrameworkError as e:
+            self.flag(project, mission, phase, f"merge not done ({e.code}): {_one_line(e.message, 600)}")
+            return None
+        finally:
+            self.dispatching.discard(key)
+        self.state.clear_flag(project, mission, phase)
+        self._dry_runs.pop((project, mission), None)
+        self.state.log(text, project=project, mission=mission, wp=phase)
+        self.invalidate(project, mission)
+        await self.bump()
+        return text
 
     async def resume_after_limit(self, project: str, mission: str, phase: str, run_id: int) -> int | None:
         """Resume, in its own session, a phase run the usage limit cut off, once its agent can work again.
@@ -847,7 +931,7 @@ class Scheduler:
             self.flag(project, mission, phase, f"{run.agent} hit its usage limit and is no longer configured: Retry")
             return None
         active = self.state.runs(active=True)
-        if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
+        if self._phase_busy(project, active):
             return None
         h = self.health.get(run.agent)
         if (h and not h.ok) or sum(1 for r in active if r.agent == run.agent) >= acfg.max_parallel:
@@ -870,37 +954,38 @@ class Scheduler:
         if target == run.agent or target not in self.cfg.agents:
             return None
         active = self.state.runs(active=True)
-        if any(r.project == project and r.role in pl.PHASE_ROLES for r in active):
+        if self._phase_busy(project, active):
             return None
         h = self.health.get(target)
         if (h and not h.ok) or sum(1 for r in active if r.agent == target) >= self.cfg.agents[target].max_parallel:
             return None
         self.dispatching.add(key)
         try:
-            python = phase != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
-                                                                          self.project_path(project))
-            if any(r.project == project and r.role in pl.PHASE_ROLES for r in self.state.runs(active=True)):
+            fw = self.fw(project)
+            python = phase != "mission-review" or await asyncio.to_thread(fw.has_python, self.project_path(project))
+            if self._phase_busy(project):
                 return None
-            prompt = pl.phase_prompt(phase, mission, brief, python)
-            note = pl.HANDOFF_PHASE_NOTE.format(old_agent=run.agent, phase=pl.LABELS.get(phase, phase),
-                                                mission=mission)
+            prompt = fw.phase_prompt(self.project_path(project), mission, phase, brief, python)
+            note = fw.handoff_phase_note(run.agent, phase, mission)
             if run.kind == "chat" and run.info.get("message"):
                 note += f"\n\nLatest message from the human that was interrupted (do what they asked):\n{run.info['message']}"
             full_prompt = f"{prompt}\n\n---\n{note}"
             self.state.clear_flag(project, mission, phase)
             new_id = self._start_run(project, mission, phase, phase, "handoff", target, self.project_path(project),
                                      full_prompt, {"phase": phase, "handoff_from": run.id})
-            self.state.log(f"fallback: {run.agent} at usage limit → handed off {pl.LABELS[phase]} to {target} "
+            self.state.log(f"fallback: {run.agent} at usage limit → handed off "
+                           f"{self.spec(project).labels.get(phase, phase)} to {target} "
                            f"(run #{new_id})", level="info", project=project, mission=mission, wp=phase)
             return new_id
         finally:
             self.dispatching.discard(key)
 
     async def start_mission(self, project: str, brief: str) -> int:
-        """New mission from a brief: /spec-kitty.specify under a draft key until spec-kitty names it."""
+        """New mission from a brief: the framework's first phase (/spec-kitty.specify, /openspec-propose) under a
+        draft key until the framework names it."""
         await self.refresh_missions(force=True)
         known = [m["mission_slug"] for m in self.missions.get(project, [])]
-        did = self.state.add_draft(project, brief, self.cfg.routing.for_phase("specify"), known)
+        did = self.state.add_draft(project, brief, self.cfg.routing.for_phase(self.spec(project).initial_phase), known)
         self.state.log(f"new mission (draft {did}): {_one_line(brief, 160)}", project=project, mission=f"draft-{did}")
         await self.draft_step(self.state.drafts(project=project)[0])
         return did
@@ -909,55 +994,60 @@ class Scheduler:
         """A new mission is known only by its draft key until spec-kitty creates it. Adopt the new slug once the
         specify run ends (agents sometimes recreate a mission mid-run), and re-adopt if the adopted one vanishes."""
         project, key = d["project"], d["key"]
+        fw = self.fw(project)
+        first = fw.pipeline_spec().initial_phase
         current = set(m["mission_slug"] for m in self.missions.get(project, []))
         taken = {x["mission"] for x in self.state.drafts(project=project) if x["mission"] and x["id"] != d["id"]}
 
         def created(slug: str) -> str:
-            return self.kitty.meta(self.project_path(project), slug).get("created_at") or ""
+            if fw.name == "spec-kitty":  # through `kitty.meta`, which tests replace
+                return self.kitty.meta(self.project_path(project), slug).get("created_at") or ""
+            return fw.created_at(self.project_path(project), slug)
 
         new = [slug for slug in current if slug not in d["known"] and slug not in taken]
         if d["mission"]:  # adopted earlier: still there?
             old = d["mission"]
-            if old in current or self.kitty.mission_dir(self.project_path(project), old).is_dir() or not new:
+            if old in current or fw.mission_dir(self.project_path(project), old).is_dir() or not new:
                 return
             slug = max(new, key=created)
             self.state.adopt_draft(d["id"], project, slug, rename_from=old)
-            for ph in pl.PHASE_ROLES:
+            for ph in fw.pipeline_spec().phase_roles:
                 self.state.clear_flag(project, slug, ph)
             self.state.log(f"mission {old} was recreated as {slug}; following it", project=project, mission=slug)
             await self.bump()
             return
-        run = self.state.current_run(project, key, "specify")
+        run = self.state.current_run(project, key, first)
         if run is not None and run.active:
             return
         if new:
             slug = max(new, key=created)
             self.state.adopt_draft(d["id"], project, slug)
-            self.state.clear_flag(project, slug, "specify")
+            self.state.clear_flag(project, slug, first)
             self.state.set_autopilot(project, slug, True, "running")
-            self.state.log(f"spec-kitty created mission {slug} for draft {d['id']}; autopilot on",
+            self.state.log(f"{fw.name} created mission {slug} for draft {d['id']}; autopilot on",
                            project=project, mission=slug)
             await self.bump()
             return
         if run is None:
-            await self.dispatch_phase(project, key, "specify", brief=d["brief"])
+            await self.dispatch_phase(project, key, first, brief=d["brief"])
         elif run.hit_limit:  # the usage limit cut the specify run off: hand off if fallback ready, else hold
             if run.agent in self.limited:
                 fb = self._pick_agent(run.agent)
                 if fb != run.agent:
-                    await self.handoff_phase(project, key, "specify", run.id, brief=d["brief"])
+                    await self.handoff_phase(project, key, first, run.id, brief=d["brief"])
                 else:
-                    self._log_hold(project, key, "specify", run.agent)
+                    self._log_hold(project, key, first, run.agent)
             else:
-                await self.resume_after_limit(project, key, "specify", run.id)
-        elif "specify" not in self.state.flags(project, key):
-            self.flag(project, key, "specify", pl.CHAT_WAITING if run.kind == "chat" else
+                await self.resume_after_limit(project, key, first, run.id)
+        elif first not in self.state.flags(project, key):
+            self.flag(project, key, first, pl.CHAT_WAITING if run.kind == "chat" else
                       f"{run.agent} stopped before creating the mission: read its last message and reply")
 
     async def execute(self, project: str, mission: str, act: Action) -> None:
         if act.kind == "complete":
             self.state.set_autopilot(project, mission, False, "ready_for_accept")
-            self.state.log("all work packages approved: autopilot off, ready for `spec-kitty accept`",
+            nxt = "`spec-kitty accept`" if self.fw(project).name == "spec-kitty" else "the merge"
+            self.state.log(f"all work packages approved: autopilot off, ready for {nxt}",
                            project=project, mission=mission)
         elif act.kind == "flag":
             self.flag(project, mission, act.wp, act.reason)
@@ -999,9 +1089,9 @@ class Scheduler:
         lane = next((w.lane for w in snap.wps if w.wp_id == wp), None) if snap else None
         if lane == "blocked" and parent.role == "implement":
             try:
-                await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, target_agent,
-                                  self.policy(target_agent), "Kitty Conductor: fallback takeover from blocked")
-            except KittyError as e:
+                await self._kitty(self.fw(project).resume_blocked, self.project_path(project), mission, wp,
+                                  target_agent, self.policy(target_agent), "Kitty Conductor: fallback takeover from blocked")
+            except FrameworkError as e:
                 self.flag(project, mission, wp, f"could not reopen blocked {wp} for fallback ({e.code}): "
                                                  f"{e.message[:200]}")
                 return None
@@ -1076,12 +1166,13 @@ class Scheduler:
             self.invalidate(project, mission)
             snap = await self.snapshot(project, mission)
             lane = next((w.lane for w in snap.wps if w.wp_id == wp), None)
+        fw = self.fw(project)
         if lane == "blocked" and role == "implement":
             # spec-kitty allows blocked -> in_progress only; the agent hands on from there when you're done.
             try:
-                await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, agent_name,
+                await self._kitty(fw.resume_blocked, self.project_path(project), mission, wp, agent_name,
                                   self.policy(agent_name), "Kitty Conductor: owner is working with the agent")
-            except KittyError as e:
+            except FrameworkError as e:
                 return fail(f"could not reopen the blocked WP ({e.code}): {e.message[:200]}")
             self.invalidate(project, mission)
         self.state.clear_flag(project, mission, wp)
@@ -1097,30 +1188,25 @@ class Scheduler:
                                         parent_id=target.id, agent=agent_name, session_id=sid,
                                         workspace=ws, prompt_file=target.prompt_file,
                                         meta={**target.info, "message": text})
-            ok = self._launch(run_id, self.adapter(agent_name).resume(
-                role, CHAT_PROMPT.format(message=text, service=SERVICE_BIN), Path(ws),
+            ok = self._launch(run_id, self.adapter(agent_name, project).resume(
+                role, fw.chat_prompt(text, SERVICE_BIN), Path(ws),
                 sid, self.sandbox(project, mission, run_id, role, wp)))
         else:
             # Handing off a chat to a fallback agent that has no prior session on this WP/phase yet.
-            prompt_text = CHAT_PROMPT.format(message=text, service=SERVICE_BIN)
-            if role in pl.PHASE_ROLES:
-                python = role != "mission-review" or await asyncio.to_thread(self.kitty.has_python,
-                                                                             self.project_path(project))
-                prompt_text = (pl.phase_prompt(role, mission, "", python) + "\n\n---\n"
-                               + pl.HANDOFF_PHASE_NOTE.format(old_agent=parent.agent,
-                                                              phase=pl.LABELS.get(role, role), mission=mission)
-                               + "\n\n" + prompt_text)
+            prompt_text = fw.chat_prompt(text, SERVICE_BIN)
+            if fw.is_phase(role):
+                python = role != "mission-review" or await asyncio.to_thread(fw.has_python, self.project_path(project))
+                prompt_text = (fw.phase_prompt(self.project_path(project), mission, role, "", python) + "\n\n---\n"
+                               + fw.handoff_phase_note(parent.agent, role, mission) + "\n\n" + prompt_text)
             else:
-                prompt_text = (f"Previous {role} agent {parent.agent} is at its usage limit. You are taking over "
-                               f"for {wp} in workspace {ws}. Inspect git status/log and kitty-specs if needed.\n\n"
-                               + prompt_text)
+                prompt_text = fw.wp_handoff_note(role, wp, ws, parent.agent) + "\n\n" + prompt_text
             acfg = self.cfg.agents[agent_name]
             new_sid = str(uuid.uuid4()) if acfg.kind == "claude" else None
             run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=role, kind="chat",
                                         parent_id=parent.id, agent=agent_name, session_id=new_sid,
                                         workspace=ws, prompt_file=parent.prompt_file,
                                         meta={**parent.info, "message": text, "handoff_from": parent.id})
-            ok = self._launch(run_id, self.adapter(agent_name).start(
+            ok = self._launch(run_id, self.adapter(agent_name, project).start(
                 role, prompt_text, Path(ws), new_sid, self.sandbox(project, mission, run_id, role, wp)))
         for m in msgs:
             self.state.update_message(m["id"], status="sent" if ok else "failed", run_id=run_id, sent_at=time.time())
@@ -1139,8 +1225,8 @@ class Scheduler:
         """Best effort: a failed Activity Log write is logged, never blocks the loop."""
         note = kitty_safe(note)
         try:
-            await self._kitty(self.kitty.add_history, self.project_path(project), mission, wp, agent, note)
-        except (KittyError, OSError) as e:
+            await self._kitty(self.fw(project).add_history, self.project_path(project), mission, wp, agent, note)
+        except (FrameworkError, OSError) as e:
             self.state.log(f"could not write Activity Log: {getattr(e, 'message', e)}"[:300], level="warn",
                            project=project, mission=mission, wp=wp)
 
@@ -1151,9 +1237,9 @@ class Scheduler:
 
     async def block(self, project: str, mission: str, wp: str, reason: str) -> None:
         try:
-            await self._kitty(self.kitty.transition, self.project_path(project), mission, wp,
-                              "blocked", ACTOR, f"Kitty Conductor: {reason}")
-        except KittyError as e:
+            await self._kitty(self.fw(project).block, self.project_path(project), mission, wp, ACTOR,
+                              f"Kitty Conductor: {reason}")
+        except FrameworkError as e:
             self.flag(project, mission, wp, f"could not block ({e.code}): {reason}")
             return
         self.flag(project, mission, wp, f"moved to blocked: {reason}")
@@ -1172,11 +1258,12 @@ class Scheduler:
             self.dispatching.discard(key)
 
     async def _unblock(self, project: str, mission: str, wp: str, agent: str) -> int | None:
-        await self._kitty(self.kitty.resume_blocked, self.project_path(project), mission, wp, agent,
+        fw = self.fw(project)
+        await self._kitty(fw.resume_blocked, self.project_path(project), mission, wp, agent,
                           self.policy(agent), "Kitty Conductor: unblocked from dashboard")
         self.state.clear_flag(project, mission, wp)
         # Give the WP a fresh review-cycle budget, otherwise autopilot would re-block it at once.
-        cycles = self.kitty.review_cycles(self.project_path(project), mission).get(wp, 0)
+        cycles = fw.review_cycles(self.project_path(project), mission).get(wp, 0)
         self.state.forgive(project, mission, wp, cycles)
         self.state.log(f"unblocked → in_progress, handed to {agent}", project=project, mission=mission, wp=wp)
         await self.history(project, mission, wp, ACTOR, f"Unblocked from the Kitty Conductor dashboard: moved to "
@@ -1185,23 +1272,77 @@ class Scheduler:
         return await self._dispatch_locked(project, mission, wp, "implement", agent, "rework", "")
 
     async def submit(self, project: str, mission: str, wp: str, run_id: int) -> None:
-        """Implementer said done: in_progress -> for_review (spec-kitty's commit gate applies)."""
+        """Implementer said done: in_progress -> for_review (the framework's own gate applies: spec-kitty's commit
+        gate; for OpenSpec ticked tasks, a clean worktree and new commits)."""
         run = self.state.run(run_id)
         try:
-            await self._kitty(self.kitty.mark_subtasks_done, self.project_path(project), mission, wp)
-            await self._kitty(self.kitty.submit_for_review, self.project_path(project), mission, wp, run.agent,
+            await self._kitty(self.fw(project).submit_for_review, self.project_path(project), mission, wp, run.agent,
                               self.policy(run.agent), f"Implemented by {run.agent} (conductor run #{run.id})")
-        except KittyError as e:
+        except FrameworkError as e:
             if self.state.nudges_since_primary(project, mission, wp) >= self.cfg.limits.max_nudges:
                 self.flag(project, mission, wp, f"for_review rejected ({e.code}): {e.message[:300]}")
             else:
                 await self.nudge(project, mission, wp, run_id,
-                                 f"spec-kitty refused to move {wp} to for_review: {e.code}: {e.message[:1500]}")
+                                 f"{self.fw(project).name} refused to move {wp} to for_review: {e.code}: "
+                                 f"{e.message[:1500]}")
             return
         self.state.log(f"→ for_review (implemented by {run.agent})", project=project, mission=mission, wp=wp)
         await self.history(project, mission, wp, run.agent,
                            f"Kitty Conductor run #{run.id} ({run.kind}): implementation done, moved to for_review. "
                            f"{_one_line(run.summary)}")
+
+    # ---- `kitty-conductor wp ...` (OpenSpec work packages) ---------------------
+    WP_COMMAND_ROLES = {"submit": ("implement",), "approve": ("review",), "reject": ("review",),
+                        "block": ("implement", "review")}
+
+    def feedback_allowed(self, run: Run, path: Path) -> bool:
+        """A reviewer's feedback file must be one it was allowed to write: its pending feedback dir or its
+        run's scratch dir (the conductor copies the file into its review records)."""
+        fw = self.fw(run.project)
+        roots = [fw.feedback_file(self.project_path(run.project), run.mission, run.wp).parent,
+                 self.cfg.data_dir / "scratch" / str(run.id)]
+        p = path.resolve()
+        return any(p.parent == r.resolve() or r.resolve() in p.parents for r in roots)
+
+    async def wp_command(self, run: Run, action: str, note: str = "", reason: str = "",
+                         feedback_file: str = "") -> dict:
+        """An agent hands its OpenSpec work package on (`kitty-conductor wp submit|approve|reject|block`). The
+        run that asks decides which WP it is, and its role decides what it may do: implementers submit,
+        reviewers approve or reject, either may block. Raises FrameworkError when refused."""
+        fw = self.fw(run.project)
+        if fw.name != "openspec":
+            raise FrameworkError("NOT_SUPPORTED", "spec-kitty work packages are handed on with spec-kitty's own "
+                                                  "commands (move-task), not `kitty-conductor wp`")
+        allowed = self.WP_COMMAND_ROLES.get(action)
+        if allowed is None:
+            raise FrameworkError("UNKNOWN_ACTION", f"unknown action {action!r}")
+        if fw.is_phase(run.role) or run.role not in allowed:
+            raise FrameworkError("WRONG_ROLE", f"a {run.role} run can't {action} (only {' or '.join(allowed)})")
+        path = self.project_path(run.project)
+        tag = f"{run.agent} (run {run.id})"
+        if action == "reject":
+            if not feedback_file:
+                raise FrameworkError("NO_FEEDBACK", "pass --feedback-file with your review feedback")
+            if not self.feedback_allowed(run, Path(feedback_file)):
+                raise FrameworkError("BAD_FEEDBACK_PATH", "write the feedback file where your instructions say: "
+                                     f"{fw.feedback_file(path, run.mission, run.wp)}")
+        async with self._write_lock:
+            if action == "submit":
+                result = await asyncio.to_thread(fw.submit_for_review, path, run.mission, run.wp, tag, None,
+                                                 _one_line(note, 600))
+            elif action == "approve":
+                result = await asyncio.to_thread(fw.approve, path, run.mission, run.wp, tag, _one_line(note, 900))
+            elif action == "reject":
+                result = await asyncio.to_thread(fw.reject, path, run.mission, run.wp, tag, feedback_file,
+                                                 _one_line(note, 600))
+            else:
+                result = await asyncio.to_thread(fw.block, path, run.mission, run.wp, tag,
+                                                 _one_line(reason or note, 600) or "no reason given")
+        self.state.log(f"{run.agent} ran wp {action}: {run.wp} → {result.get('lane')}", project=run.project,
+                       mission=run.mission, wp=run.wp)
+        self.invalidate(run.project, run.mission)
+        await self.bump()
+        return result
 
     # ---- dispatch ------------------------------------------------------------
     def _launch(self, run_id: int, launch) -> bool:
@@ -1220,8 +1361,8 @@ class Scheduler:
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=role, kind=kind,
                                     parent_id=parent_id, agent=agent, session_id=sid, workspace=str(workspace),
                                     prompt_file=meta.get("prompt_path"), meta=meta)
-        ok = self._launch(run_id, self.adapter(agent).start(role, prompt, workspace, sid,
-                                                            self.sandbox(project, mission, run_id, role, wp)))
+        ok = self._launch(run_id, self.adapter(agent, project).start(role, prompt, workspace, sid,
+                                                                     self.sandbox(project, mission, run_id, role, wp)))
         self.state.log(f"{kind} → {agent} (run #{run_id})" if ok else f"{kind} → {agent}: failed to start",
                        level="info" if ok else "error", project=project, mission=mission, wp=wp)
         return run_id
@@ -1229,9 +1370,8 @@ class Scheduler:
     def prior_reviews(self, project: str, mission: str, wp: str) -> list[Path]:
         """Earlier review-cycle artifacts for a WP (spec-kitty's, plus ones the conductor wrote before it
         switched to native reviews), oldest first."""
-        tasks = self.kitty.mission_dir(self.project_path(project), mission) / "tasks"
-        files = list(tasks.glob(f"{wp}-*/review-cycle-*.md"))
-        files += list((self.reviews_dir / project / mission).glob(f"{wp}-cycle-*.md"))
+        files = set(self.fw(project).prior_review_files(self.project_path(project), mission, wp))
+        files |= set((self.reviews_dir / project / mission).glob(f"{wp}-cycle-*.md"))
         return sorted(files, key=lambda f: f.stat().st_mtime)
 
     def _preamble(self, project: str, mission: str, wp: str, role: str, info: dict, note: str = "") -> str:
@@ -1267,6 +1407,16 @@ class Scheduler:
         # spec-kitty's --agent is the claim identity; the conductor's agent name matches what it records on
         # its own transitions (block/unblock), so the claim and the action agree.
         path = self.project_path(project)
+        fw = self.fw(project)
+        if fw.name != "spec-kitty":
+            try:
+                res = await self._kitty(fw.prepare_action, path, mission, wp, role, agent, note=note)
+            except FrameworkError as e:
+                self.flag(project, mission, wp, f"{role} of {wp} could not start ({e.code}): {refusal(e.message)}")
+                return None
+            self.invalidate(project, mission)
+            return self._start_run(project, mission, wp, role, kind, agent, Path(res.workspace_path), res.prompt,
+                                   res.run_meta())
         ack = NOT_BULK_EDIT in self.state.approvals(project, mission)
         try:
             info = await self._kitty(self.kitty.action, path, mission, wp, role, agent, not_bulk_edit=ack)
@@ -1313,14 +1463,15 @@ class Scheduler:
         run_id = self.state.add_run(project=project, mission=mission, wp=wp, role=parent.role, kind=kind,
                                     parent_id=parent.id, agent=parent.agent, session_id=sid,
                                     workspace=parent.workspace, prompt_file=parent.prompt_file, meta=parent.info)
-        if prompt is None and parent.role in pl.PHASE_ROLES:
+        fw = self.fw(project)
+        if prompt is None and fw.is_phase(parent.role):
             prompt = (f"Kitty Conductor: {problem or 'please continue.'}\nContinue the {parent.role} phase from where you "
                       f"stopped. If you need the human, put your question in your final message and end your turn.")
         elif prompt is None:
             snap = self.snapshots.get((project, mission))
             lane = next((w.lane for w in snap.wps if w.wp_id == wp), "?") if snap else "?"
-            prompt = NUDGE_PROMPT.format(wp=wp, lane=lane, problem=problem, finish=FINISH[parent.role])
-        self._launch(run_id, self.adapter(parent.agent).resume(parent.role, prompt, Path(parent.workspace),
+            prompt = fw.nudge_prompt(wp, lane, problem, parent.role)
+        self._launch(run_id, self.adapter(parent.agent, project).resume(parent.role, prompt, Path(parent.workspace),
                                                                sid,
                                                                self.sandbox(project, mission, run_id, parent.role, wp)))
         self.state.log(f"nudged {parent.agent} (run #{run_id}): {problem[:120]}",

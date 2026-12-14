@@ -325,6 +325,46 @@ How the pipeline works:
 - **One phase run per project at a time.** Phases share the main checkout and its git commits. Nothing
   starts while any agent is still working on the mission.
 
+## OpenSpec projects
+A project can use [OpenSpec](https://github.com/Fission-AI/OpenSpec) instead of spec-kitty. The conductor
+detects the framework from the project's marker directory (`.kittify/` for spec-kitty, `openspec/` for
+OpenSpec), so one `conductor.yaml` can mix both. When a repo has both, set it on the project:
+
+```yaml
+projects:
+  - path: /path/to/game            # .kittify/ → spec-kitty
+  - path: /path/to/service         # openspec/ → OpenSpec
+    framework: openspec            # only needed when both marker directories exist
+    openspec_split_threshold: 6    # tasks needed before a change is split into one WP per section
+
+openspec: openspec                 # the CLI (npm install -g @fission-ai/openspec), checked on /p/health
+```
+
+Set the project up with `openspec init --tools claude --scope project` (add `antigravity` for agy), so its
+skills live in the repo. An OpenSpec change runs through a shorter pipeline:
+
+```
+Propose → Build (WP loop) → Merge → Archive
+  ✔ approve            ✔ approve (dry run shown)
+```
+| phase | runs | done when |
+|---|---|---|
+| Propose | `/openspec-propose <brief>` | `openspec status` says planning is complete and the agent confirmed `PHASE COMPLETE` (Build needs the change dir committed) |
+| Build | the WP loop, in a worktree on branch `openspec/<change>` | every WP approved |
+| Merge | the conductor itself: `git merge --no-ff openspec/<change>` into the branch the change started from, then removes the worktree and the branch (never pushes) | every WP `done` |
+| Archive | `openspec archive <change> --yes`, then a commit | the change is under `openspec/changes/archive/` |
+
+- **Work packages:** a change with fewer than `openspec_split_threshold` tasks, or a single `## N.` section,
+  is one WP. A larger one gets a WP per numbered section of `tasks.md`, each depending on the one before.
+  The split is fixed when the first WP starts; sections added later join the last WP.
+- **Lanes** live in the conductor's database, not in the repo. Agents move their WP with
+  `kitty-conductor wp submit | approve | reject --feedback-file F | block --reason R`; the conductor checks
+  the run's role, and `submit` refuses until the WP's tasks are ticked, the worktree is clean and there is a
+  new commit. Review feedback is kept under `<data_dir>/reviews/<project>/<change>/`.
+- **Gates:** `after:propose` and `before:merge` by default. Gates on phases a framework lacks never apply, and a
+  `pause_after` or `pause_before` list that names none of a framework's phases (one written for spec-kitty only)
+  leaves that framework its own defaults. An empty list still means no gates.
+
 ## The WP loop (Build)
 It watches every work package (WP) and dispatches headless agents: implementation goes to one agent,
 review to another, and rework comes back.
@@ -432,6 +472,8 @@ State lives in `.conductor/`:
 | File | Role |
 |---|---|
 | `conductor/kitty.py` | spec-kitty CLI adapter (JSON envelopes, typed errors) |
+| `conductor/frameworks/` | the framework layer: detection, each framework's pipeline, and the spec-kitty and OpenSpec backends |
+| `conductor/wp_cli.py` | `kitty-conductor wp`, how agents hand OpenSpec work packages on |
 | `conductor/scheduler.py` | `decide()`, a pure decision table, plus the async loop that executes its actions |
 | `conductor/agents.py` | Claude Code / local-model / Antigravity adapter argv, per-role sandbox, system notes, transcript rendering |
 | `conductor/usage.py` | Claude plan usage limits from `rate_limit_event` lines, Antigravity quotas from `agy usage --json` |

@@ -62,9 +62,13 @@ class Usage:
     @property
     def limited(self) -> bool:
         """Out of quota right now (and the reset time hasn't passed yet)."""
+        return self.limited_at(time.time())
+
+    def limited_at(self, now: float) -> bool:
+        """Out of quota at `now`: rejected, and the reset time is still ahead."""
         if self.status != "rejected":
             return False
-        return not self.resets_at or self.resets_at > time.time()
+        return not self.resets_at or self.resets_at > now
 
     @property
     def hide_pill(self) -> bool:

@@ -1,0 +1,9 @@
+{
+  "status": [
+    {
+      "severity": "error",
+      "code": "change_error",
+      "message": "Change 'nope' not found. Available changes:\n  add-div\n  nested-group"
+    }
+  ]
+}

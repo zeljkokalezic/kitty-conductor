@@ -20,7 +20,8 @@ from markdown_it import MarkdownIt
 from .. import config as config_mod
 from ..agents import StreamRenderer
 from ..health import LOCAL_MODELS
-from ..kitty import Kitty, KittyError
+from ..frameworks import FrameworkError
+from ..kitty import Kitty
 from ..runner import Runner
 from ..scheduler import Scheduler
 from .. import services as services_mod
@@ -174,7 +175,10 @@ def create_app(cfg_path: Path) -> FastAPI:
 
     def ctx(request: Request, **kw) -> dict:
         return {"request": request, "cfg": sched.cfg, "health": sched.health,
-                "spec_kitty_health": sched.spec_kitty_health, "usage": sched.usage,
+                "spec_kitty_health": sched.spec_kitty_health, "framework_health": sched.framework_health,
+                "frameworks": {p.name: sched.fw(p.name).name for p in sched.cfg.projects},
+                "initial_phases": {p.name: sched.spec(p.name).initial_phase for p in sched.cfg.projects},
+                "usage": sched.usage,
                 "usage_next_at": sched.usage_next_at, "limited": sched.limited, **kw}
 
     def ok(**kw) -> JSONResponse:
@@ -205,18 +209,16 @@ def create_app(cfg_path: Path) -> FastAPI:
         return w
 
     def reviews(project: str, mission: str, wp: str) -> list[dict]:
-        """Every review cycle's feedback for a WP: spec-kitty's artifacts and the conductor's, newest first."""
-        tasks = sched.kitty.mission_dir(sched.project_path(project), mission) / "tasks"
-        files = list(tasks.glob(f"{wp}-*/review-cycle-*.md"))
-        files += list((sched.reviews_dir / project / mission).glob(f"{wp}-cycle-*.md"))
+        """Every review cycle's feedback for a WP: the framework's artifacts and the conductor's, newest first."""
+        files = sched.prior_reviews(project, mission, wp)
         out = []
-        for f in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True):
+        for f in reversed(files):
             text = f.read_text(errors="replace")
             body = text.split("---", 2)[2] if text.startswith("---") else text
             head = body[:600].lower()
             verdict = "approved" if ("approved" in head and "changes" not in head) else "changes requested"
             out.append({"name": f.stem, "path": f, "at": f.stat().st_mtime, "body": body, "verdict": verdict,
-                        "source": "conductor" if sched.reviews_dir in f.parents else "spec-kitty"})
+                        "source": "conductor" if sched.reviews_dir in f.parents else sched.fw(project).name})
         return out
 
     # ---- pages ---------------------------------------------------------------
@@ -232,7 +234,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     @app.get("/m/{project}/{mission}/wp/{wp}", response_class=HTMLResponse)
     async def wp_page(request: Request, project: str, mission: str, wp: str, run: int | None = None):
         await wp_or_404(project, mission, wp)
-        detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
+        detail = await asyncio.to_thread(sched.fw(project).wp_detail, sched.project_path(project), mission, wp)
         runs = state.runs(project=project, mission=mission, wp=wp, limit=1)
         selected = run or (runs[0].id if runs else None)
         return tpl.TemplateResponse(request, "wp.html", ctx(
@@ -248,7 +250,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     @app.get("/p/wp/{project}/{mission}/{wp}/info", response_class=HTMLResponse)
     async def p_wp_info(request: Request, project: str, mission: str, wp: str):
         w = await wp_or_404(project, mission, wp)
-        detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
+        detail = await asyncio.to_thread(sched.fw(project).wp_detail, sched.project_path(project), mission, wp)
         return tpl.TemplateResponse(request, "_wp_info.html", ctx(
             request, project=project, mission=mission, c=card(project, mission, w, state.flags(project, mission)),
             w=w, detail=detail, reviews=reviews(project, mission, wp)))
@@ -257,7 +259,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def p_wp_body(request: Request, project: str, mission: str, wp: str):
         """The WP file itself (spec + Activity Log). Live so new Activity Log lines appear without a reload."""
         await wp_or_404(project, mission, wp)
-        detail = await asyncio.to_thread(sched.kitty.wp_detail, sched.project_path(project), mission, wp)
+        detail = await asyncio.to_thread(sched.fw(project).wp_detail, sched.project_path(project), mission, wp)
         return tpl.TemplateResponse(request, "_wp_body.html", ctx(request, detail=detail))
 
     def chat_ctx(project: str, mission: str, wp: str) -> dict:
@@ -266,9 +268,10 @@ def create_app(cfg_path: Path) -> FastAPI:
             svc["log_tail"] = services_mod.tail(svc["log_path"], 30) if svc["log_path"] else ""
         cur = state.current_run(project, mission, wp)
         decisions = []
-        if wp in pl.PHASE_ROLES:  # open Decision Moments for this phase, as answer cards above the composer
-            decisions = [d for d in sched.kitty.decisions(sched.project_path(project), mission)
-                         if d["origin"] == wp or d["origin"] not in pl.PHASE_ROLES]
+        if sched.is_phase(project, wp):  # open Decision Moments for this phase, as answer cards above the composer
+            roles = sched.spec(project).phase_roles
+            decisions = [d for d in sched.fw(project).decisions(sched.project_path(project), mission)
+                         if d["origin"] == wp or d["origin"] not in roles]
             pending = [m["text"] for m in state.messages(project=project, mission=mission, wp=wp, limit=20)
                        if m["status"] == "pending"]
             for d in decisions:
@@ -285,8 +288,8 @@ def create_app(cfg_path: Path) -> FastAPI:
 
     async def subject_or_404(project: str, mission: str, key: str):
         """A WP, or a mission phase (whose runs and chat are keyed by the phase name)."""
-        if key in pl.PHASE_ROLES:
-            _check(project)
+        _check(project)
+        if sched.is_phase(project, key):
             return None
         return await wp_or_404(project, mission, key)
 
@@ -305,58 +308,47 @@ def create_app(cfg_path: Path) -> FastAPI:
         enabled, ap_state = state.autopilot(project, mission)
         return tpl.TemplateResponse(request, "_pipeline.html", ctx(
             request, project=project, mission=mission, view=view, autopilot=enabled, ap_state=ap_state,
-            gate_label=pl.gate_label(view["gate"]) if view["gate"] else None))
+            gate_label=pl.gate_label(view["gate"], sched.spec(project)) if view["gate"] else None,
+            framework=sched.fw(project).name, last_label=sched.spec(project).phases[-1].label))
 
     @app.get("/m/{project}/{mission}/phase/{phase}", response_class=HTMLResponse)
     async def phase_page(request: Request, project: str, mission: str, phase: str, run: int | None = None):
         _check(project)
-        if phase not in pl.PHASE_ROLES:
+        if not sched.is_phase(project, phase):
             raise HTTPException(404, f"unknown phase {phase}")
         runs = state.runs(project=project, mission=mission, wp=phase, limit=1)
         selected = run or (runs[0].id if runs else None)
         return tpl.TemplateResponse(request, "phase.html", ctx(
-            request, project=project, mission=mission, wp=phase, phase=phase, label=pl.LABELS[phase],
+            request, project=project, mission=mission, wp=phase, phase=phase, label=sched.spec(project).labels[phase],
             selected=selected, follow=run is None, draft=mission.startswith("draft-")))
 
     def _artifact(project: str, mission: str, phase: str) -> dict | None:
-        path = sched.project_path(project)
-        mdir = sched.kitty.mission_dir(path, mission)
-        files = {"specify": mdir / "spec.md", "plan": mdir / "plan.md", "tasks": mdir / "tasks.md",
-                 "analyze": mdir / "analysis-report.md", "mission-review": sched.kitty.review_report(path, mission),
-                 "retrospective": sched.kitty.retrospective(path, mission)}
-        f = files.get(phase)
-        if f is None or not f.exists():
-            return None
-        text = f.read_text(errors="replace")
-        front = ""
-        if f.suffix == ".md" and text.startswith("---\n") and "\n---" in text[4:]:  # YAML front matter
-            end = text.index("\n---", 4)
-            front, text = text[4:end].strip(), text[end + 4:].lstrip("-").lstrip("\n")
-        return {"path": str(f), "text": text[:200_000], "md": f.suffix == ".md", "front": front[:20_000],
-                "blank": phase in ("specify", "plan") and not pl.written(f)}
+        return sched.fw(project).phase_artifact(sched.project_path(project), mission, phase)
 
     @app.get("/p/phase/{project}/{mission}/{phase}/info", response_class=HTMLResponse)
     async def p_phase_info(request: Request, project: str, mission: str, phase: str):
         _check(project)
-        if phase not in pl.PHASE_ROLES:
+        if not sched.is_phase(project, phase):
             raise HTTPException(404)
+        fw, sp, path = sched.fw(project), sched.spec(project), sched.project_path(project)
         view = await sched.pipeline(project, mission)
         ph = next(x for x in view["phases"] if x["phase"] == phase)
-        decisions = sched.kitty.decisions(sched.project_path(project), mission, None)
+        decisions = fw.decisions(path, mission, None)
         open_d = [d for d in decisions if d["status"] == "open"]
         answered = [d for d in decisions if d["status"] != "open" and d["origin"] == phase]
         gate = view["gate"]
         gate_here = gate and (gate.split(":", 1)[1] == phase)  # after:<this> or before:<this>
         dry_run = await sched.merge_dry_run(project, mission) if phase == "merge" and not ph["state"] == "done" else None
-        meta = sched.kitty.meta(sched.project_path(project), mission) if phase == "accept" else {}
+        meta = fw.meta(path, mission) if phase == "accept" else {}
         # Show the prompt the conductor actually sends (mission review skips `spec-kitty review` without Python).
-        python = phase != "mission-review" or await asyncio.to_thread(sched.kitty.has_python,
-                                                                      sched.project_path(project))
+        python = phase != "mission-review" or await asyncio.to_thread(fw.has_python, path)
         return tpl.TemplateResponse(request, "_phase_info.html", ctx(
-            request, project=project, mission=mission, phase=phase, label=pl.LABELS[phase], ph=ph, view=view,
-            artifact=_artifact(project, mission, phase), artifact_name=pl.ARTIFACT[phase], open_decisions=open_d,
-            answered=answered, gate=gate if gate_here else None, gate_label=pl.gate_label(gate) if gate_here else None,
-            dry_run=dry_run, meta=meta, command=pl.phase_prompt(phase, mission, "<brief>", python)))
+            request, project=project, mission=mission, phase=phase, label=sp.labels[phase], ph=ph, view=view,
+            artifact=_artifact(project, mission, phase), artifact_name=sp.artifacts[phase], open_decisions=open_d,
+            answered=answered, gate=gate if gate_here else None,
+            gate_label=pl.gate_label(gate, sp) if gate_here else None, framework=fw.name,
+            dry_run=dry_run, merge_label=fw.merge_preview_label(), meta=meta, auto=phase in sp.auto_phases,
+            command=fw.phase_prompt(path, mission, phase, "<brief>", python)))
 
     @app.get("/uploads/{path:path}")
     async def upload_file(path: str):
@@ -370,7 +362,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def api_approve(project: str = Form(...), mission: str = Form(...), gate: str = Form(...)):
         _check(project)
         when, _, phase = gate.partition(":")
-        if when not in ("after", "before") or phase not in pl.PHASES:
+        if when not in ("after", "before") or phase not in sched.spec(project).ids:
             return fail(f"unknown gate {gate}")
         await sched.approve(project, mission, gate)
         return ok()
@@ -388,14 +380,21 @@ def create_app(cfg_path: Path) -> FastAPI:
         if len(brief) < 10:
             return fail("describe the mission in a sentence or more")
         did = await sched.start_mission(project, brief[:20000])
-        return ok(draft=did, url=f"/m/{project}/draft-{did}/phase/specify")
+        return ok(draft=did, url=f"/m/{project}/draft-{did}/phase/{sched.spec(project).initial_phase}")
 
     @app.post("/api/phase/run")
     async def api_phase_run(project: str = Form(...), mission: str = Form(...), phase: str = Form(...)):
         """Start a phase by hand (autopilot off, or after a stop)."""
         _check(project)
-        if phase not in pl.PHASE_ROLES:
+        if not sched.is_phase(project, phase):
             return fail(f"unknown phase {phase}")
+        if phase in sched.spec(project).auto_phases:  # the conductor does it itself (OpenSpec's local merge)
+            state.clear_flag(project, mission, phase)
+            done = await sched.run_auto_phase(project, mission, phase)
+            if done is None:
+                flag = state.flags(project, mission).get(phase)
+                return fail(flag["reason"] if flag else "not started: an agent is still working in this project")
+            return ok(result=done)
         rid = await sched.dispatch_phase(project, mission, phase)
         if rid is None:
             return fail("not started: another phase is running in this project, or the agent isn't ready")
@@ -537,7 +536,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def _guard(coro):
         try:
             result = await coro
-        except KittyError as e:
+        except FrameworkError as e:
             return fail(f"{e.code}: {e.message}")
         except (KeyError, ValueError) as e:
             return fail(str(e))
@@ -648,6 +647,28 @@ def create_app(cfg_path: Path) -> FastAPI:
         if not run or not run.active:
             raise HTTPException(403, "only an active agent run may manage services")
         return run
+
+    @app.post("/api/wp/{action}")
+    async def api_wp(request: Request, action: str):
+        """`kitty-conductor wp submit|approve|reject|block` from inside an agent run (OpenSpec work packages).
+        The run in the X-Conductor-Run header names the WP; its role decides what it may do."""
+        rid = request.headers.get("X-Conductor-Run")
+        run = state.run(int(rid)) if rid and rid.isdigit() else None
+        if not run or not run.active:
+            return fail("only an active agent run may hand its work package on", 403)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        try:
+            result = await sched.wp_command(run, action, note=str(body.get("note") or ""),
+                                            reason=str(body.get("reason") or ""),
+                                            feedback_file=str(body.get("feedback_file") or ""))
+        except FrameworkError as e:
+            return fail(f"{e.code}: {e.message}")
+        return ok(result=result)
 
     @app.post("/api/services/start")
     async def api_service_start(request: Request):

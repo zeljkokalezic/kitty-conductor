@@ -32,7 +32,7 @@
      pauses the build, and "plan: paused" would read as the mission going backwards #}
   <div class="banner"><b>{{ act.phase if act.phase == view.current else (view.current or act.phase) }}:</b> paused, {{ act.reason }}.</div>
 {% elif act.kind == 'complete' %}
-  <div class="banner good"><b>Mission done.</b> Every phase through the retrospective is complete.</div>
+  <div class="banner good"><b>Mission done.</b> Every phase through the {{ 'archive' if framework == 'openspec' else 'retrospective' }} is complete.</div>
 {% endif %}
 {% if not autopilot and act.kind not in ('complete',) %}
   <div class="muted small">Autopilot is off: nothing starts by itself. Turn it on to drive the mission from {{ view.current or 'here' }} onward.</div>

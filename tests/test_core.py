@@ -372,7 +372,9 @@ def test_parse_claude_usage_command_output():
     assert [(w.label, w.pct) for w in u.windows] == [("5h", 6), ("7d", 1), ("7d sonnet", 100)]
     s = u.windows[0]
     assert datetime.fromtimestamp(s.resets_at, ZoneInfo("Europe/Belgrade")).strftime("%d %H:%M") == "06 16:40"
-    assert u.status == "rejected" and u.limited  # one exhausted window blocks dispatch
+    # one exhausted window blocks dispatch until its reset (judged at the reading's own time, not today's)
+    assert u.status == "rejected" and u.limited_at(now)
+    assert not u.limited_at(u.resets_at + 1)
     assert parse_usage_text("Login required", now) is None
 
     # Newer output adds segments between "used" and "resets" ("1h 23m of 5h", "day 7 of 7")
