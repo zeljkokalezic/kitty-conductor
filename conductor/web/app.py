@@ -578,6 +578,8 @@ def create_app(cfg_path: Path) -> FastAPI:
             return fail("no finished run to resume")
         flag = state.flags(project, mission).get(wp)
         state.clear_flag(project, mission, wp)
+        if latest.is_check:  # a check run has no session to resume: run the check again
+            return await _guard(sched.run_check(project, mission, wp))
         problem = f"the orchestrator stopped on this problem: {flag['reason']}" if flag else "please continue."
         return await _guard(sched.nudge(project, mission, wp, latest.id, problem))
 

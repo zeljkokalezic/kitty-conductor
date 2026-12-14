@@ -161,6 +161,7 @@ class Launch:
     cwd: Path
     env: dict[str, str] | None = None
     display_prompt: str | None = None
+    merge_stderr: bool = False   # a plain command (the check gate): stderr goes into the run log too
 
 
 @dataclass

@@ -30,6 +30,10 @@ sequenceDiagram
         I->>S: build, then move-task → for_review
         I-->>You: playtest or judgment call (WP chat)
         You-->>I: your answer
+        opt project has a check_command
+            C->>C: run it in the worktree
+            C-->>I: on failure: the output, fix it (no review yet)
+        end
         C->>R: agent action review
         alt requirements met
             R->>S: move-task → approved
@@ -50,11 +54,12 @@ Work packages move through the lanes below; the conductor steps in only when som
 stateDiagram-v2
     planned --> in_progress: agent action implement (worktree prepared)
     in_progress --> for_review: agent moves the WP on
-    for_review --> in_review: agent action review
+    for_review --> for_review: check_command fails · implementer fixes
+    for_review --> in_review: agent action review (after the check passes)
     in_review --> approved: reviewer approves
     in_review --> planned: review-feedback-N.md (fix-mode prompt)
     in_progress --> blocked: stuck run · max review cycles
-    for_review --> blocked: stuck run · max review cycles
+    for_review --> blocked: stuck run · max review cycles · max check failures
     blocked --> in_progress: you unblock or message the agent
     approved --> [*]: all WPs done → accept
 ```
@@ -69,6 +74,9 @@ stateDiagram-v2
   (screenshots, logs, sample data) to a message so the agent can read them.
 - **Sandboxed by default.** No bypass flags: implementers get `acceptEdits` plus an allowlist, reviewers can't
   write code at all, and spec-kitty commands are scoped per role.
+- **Test gate before review.** Set a project's `check_command` (for example `npm run check`) and the conductor
+  runs it in the worktree after each hand-off. A failure goes straight back to the implementer with the output,
+  so no reviewer spends a session on a build that doesn't pass.
 - **Safety rails.** Review-cycle budgets, stalled-agent nudges, usage-limit awareness for local model servers
   with automatic handoff to a fallback agent, one dispatch at a time per WP and per worktree.
 - **More than Claude.** First-class support for the Google Antigravity CLI (`agy`) and OpenAI's Codex CLI
@@ -471,6 +479,36 @@ for_review ─action review─▶ in_review ─agent: move-task─▶ approved
                                          └─ review-feedback-N.md ─▶ planned ─▶ rework (fix-mode prompt)
 ```
 
+## Test gate before review
+Give a project a `check_command` and no reviewer starts until it passes. It works the same for spec-kitty
+and OpenSpec projects; a project without one behaves exactly as before.
+
+```yaml
+projects:
+  - path: /path/to/your/game
+    check_command: npm run check   # any shell command; exit 0 means it passed
+    check_timeout_min: 20          # still running after this: counts as a failure (default 20)
+    max_check_failures: 3          # failed checks in a row before the WP is blocked (default 3)
+```
+
+- **When.** Each time a WP reaches `for_review` (the implementer handed it on, the conductor's own
+  `for_review` fallback, or you moved it there), the conductor runs the command in the WP's worktree with
+  `sh -c`, `CI=1` set and the conductor's own permissions. It is a run of its own, `#N check`, with its output
+  shown live on the WP page and `/runs/<id>` like an agent's transcript. Nothing else runs in that worktree
+  meanwhile.
+- **Pass.** The review starts as usual.
+- **Fail.** The implementer's own session is resumed with the command, its exit code and the end of its output.
+  The WP stays `for_review` (no review cycle is spent and spec-kitty's rejection count doesn't move): the
+  implementer fixes and commits, and when its turn ends the check runs again. A check that runs past
+  `check_timeout_min` is stopped and counts as a failure.
+- **Limit.** After `max_check_failures` failures in a row the WP is moved to `blocked` and flagged for you.
+  **Unblock** starts a fresh implementer session with a fresh check budget. A passed check, a review, or a reply
+  to your message also starts a new count.
+- **You stay in charge.** **Stop** on a running check flags the WP instead of counting a failure, and **Retry**
+  runs the check again. The **Review** button on a `for_review` card still starts a review straight away.
+- `/settings` lists each project's check command and limits; change them in `conductor.yaml` (the server reads
+  them at start).
+
 ## Talking to an agent
 Some stops need a person: a playtest, a benchmark on real hardware, a judgment call. The message box on
 the WP detail page (or **Reply to agent →** on a flagged card) sends your text to that WP's agent by
@@ -495,6 +533,8 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
 ## Safety rails
 - **Review cycles.** After `max_review_cycles` rejections, the WP is moved to `blocked` and flagged
   for you. Unblocking it gives it a fresh budget.
+- **Check failures.** With a `check_command`, a WP whose check fails `max_check_failures` times in a row is
+  moved to `blocked` the same way (see [Test gate before review](#test-gate-before-review)).
 - **Stalled agents.** If a run ends with the WP still in the lane it started in, the agent's own
   session is resumed `max_nudges` times. After that, an implementer's WP gets one conductor-run
   `for_review` attempt, and otherwise the WP is flagged. An agent that gives up moves its WP to
@@ -524,7 +564,8 @@ worktree. The WP page shows it with its URL, its log and a **Stop** button.
 ## State
 State lives in `.conductor/`:
 - `conductor.db`: runs, autopilot flags, needs-human flags and the activity feed;
-- `runs/<id>.jsonl`: each agent's stream-json transcript, shown live on `/runs/<id>`;
+- `runs/<id>.jsonl`: each agent's stream-json transcript, or a check run's plain output, shown live on
+  `/runs/<id>`;
 - `runs/<id>.prompt.md`: the prompt each agent was sent;
 - `scratch/<id>/`: each run's scratch folder;
 - `reviews/`: feedback from reviews done before the switch to native reviews. Native review feedback

@@ -104,6 +104,17 @@ class ProjectCfg(BaseModel):
     # spec-kitty | openspec; detected from .kittify/ or openspec/ when omitted (set it when a project has both)
     framework: Literal["spec-kitty", "openspec"] | None = None
     openspec_split_threshold: int = Field(default=6, ge=1)   # fewer tasks than this: one work package
+    # Test gate before review: a shell command the conductor runs in the WP's worktree after the implementer
+    # hands the WP on and before any reviewer starts (for example `npm run check`). Unset: no gate.
+    check_command: str | None = None
+    check_timeout_min: int = Field(default=20, ge=1)        # a check still running after this counts as failed
+    max_check_failures: int = Field(default=3, ge=1)        # failed checks in a row before the WP is blocked
+
+    @model_validator(mode="after")
+    def _blank_check(self) -> "ProjectCfg":
+        if self.check_command is not None and not self.check_command.strip():
+            self.check_command = None
+        return self
 
     @property
     def name(self) -> str:

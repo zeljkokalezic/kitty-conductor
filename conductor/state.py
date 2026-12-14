@@ -17,8 +17,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project TEXT NOT NULL, mission TEXT NOT NULL, wp TEXT NOT NULL,
-  role TEXT NOT NULL,              -- implement | review
-  kind TEXT NOT NULL DEFAULT 'primary',   -- primary | rework | nudge | adopt | chat
+  role TEXT NOT NULL,              -- implement | review | check (the test gate) | a phase
+  kind TEXT NOT NULL DEFAULT 'primary',   -- primary | rework | nudge | adopt | chat | check | check_fix
   parent_id INTEGER,
   agent TEXT NOT NULL,
   status TEXT NOT NULL,            -- running | succeeded | failed | killed | lost
@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 ACTIVE = "running"
+CHECK = "check"   # role (and kind) of a test-gate run: the project's check command, not an agent session
 
 
 @dataclass
@@ -128,6 +129,10 @@ class Run:
     @property
     def active(self) -> bool:
         return self.status == ACTIVE
+
+    @property
+    def is_check(self) -> bool:
+        return self.role == CHECK
 
     @property
     def hit_limit(self) -> bool:

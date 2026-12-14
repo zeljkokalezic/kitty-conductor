@@ -3,7 +3,7 @@
 Proposals for the next iterations, ordered by how far each moves us toward a fully autonomous
 implementation process. Each comes from something seen while building or testing v0.1.
 
-**Suggested next iteration:** 3 + 2 + 5. They are cheap and make long unattended runs much more likely
+**Suggested next iteration:** 2 + 5 (3 is done). They are cheap and make long unattended runs much more likely
 to finish without help. Item 1 is the largest step toward full autonomy and is worth its own iteration.
 
 ## Tier 1: close the autonomy gaps
@@ -15,10 +15,7 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
 2. **Escalation instead of blocking.** After N rejections (for example 2), re-route the WP's
    implementation from `claude-strata` to `claude` before moving it to `blocked`. Most blocks from a
    local model are capability limits, not spec problems.
-3. **Conductor-run test gate before review.** When the implementer reports `<status>done</status>`,
-   the conductor runs the project's check command (configurable per project, for example
-   `npm run check`) in the worktree. A failure goes straight back to the implementer with the output,
-   at no reviewer cost and in seconds.
+3. ~~**Conductor-run test gate before review.**~~ Done (2026-12-14), see below.
 4. **One-click accept and merge.** A "Ready to land" panel runs `orchestrator-api accept-mission` and
    `spec-kitty merge --dry-run`, shows the result, and runs the real merge after you approve. Keep the
    guide's rule: never reset, rebase or force-push `main` to clear `TARGET_BRANCH_NOT_SYNCHRONIZED`.
@@ -68,6 +65,14 @@ to finish without help. Item 1 is the largest step toward full autonomy and is w
   alone leaves every WP stuck in `in_progress`.
 
 ## Done
+
+- **Test gate before review** (2026-12-14), Tier 1 item 3:
+  - a per-project `check_command` (with `check_timeout_min` and `max_check_failures`) runs in the WP's worktree
+    after every hand-off to `for_review` and before any reviewer starts, as a `check` run shown live like an
+    agent's;
+  - a failure resumes the implementer's own session with the output while the WP stays `for_review`, so no
+    review cycle is spent; the check runs again after the fix, and too many failures in a row block the WP;
+  - spec-kitty and OpenSpec projects alike; without a `check_command` nothing changes.
 
 - **Usage-limit hold** (2026-12-07):
   - a review (or implementation) that ends without a verdict while its agent is out of Claude plan quota is
