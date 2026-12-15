@@ -1,10 +1,11 @@
 // Kitty Conductor: tiny client. Partials refresh on SSE ticks; forms post via fetch.
 
-let refreshing = false, again = false;
+let refreshing = false, again = false, refreshStart = 0;
 
 async function refresh() {
-  if (refreshing) { again = true; return; }  // coalesce ticks that arrive mid-refresh
-  refreshing = true;
+  // Coalesce ticks that arrive mid-refresh, but never let one wedged refresh block every later one.
+  if (refreshing && Date.now() - refreshStart < 30000) { again = true; return; }
+  refreshing = true; refreshStart = Date.now();
   try {
     for (const el of document.querySelectorAll("[data-src]")) {
       // Don't yank a field out from under the user: skip this partial while they pick in a dropdown or have
@@ -23,7 +24,7 @@ async function refresh() {
       const open = new Set(), closed = new Set();
       el.querySelectorAll("details").forEach((d) => { const k = keyOf(d); if (k) (d.open ? open : closed).add(k); });
       try {
-        const r = await fetch(el.dataset.src, { cache: "no-store" });
+        const r = await fetch(el.dataset.src, { cache: "no-store", signal: AbortSignal.timeout(10000) });
         if (!r.ok) continue;
         const html = await r.text();
         if (html === el._last) continue;  // unchanged: skip the DOM swap
@@ -60,15 +61,18 @@ function paintLive() {
   live.textContent = left === null ? "live" : left > 0 ? `live · next update in ${left}s` : "live · updating…";
 }
 
+let tickES = null, connectRetry = false;
 function connect() {
-  const es = new EventSource("/sse/ticks");
+  if (tickES) tickES.close();
+  const es = tickES = new EventSource("/sse/ticks");
   es.onopen = () => { connected = true; paintLive(); refresh(); };
   es.onmessage = (m) => {
     lastTick = Date.now(); connected = true;
     try { const d = JSON.parse(m.data); if (d.next) nextTickAt = d.next; } catch (_) { /* older server */ }
     paintLive(); refresh();
   };
-  es.onerror = () => { connected = false; paintLive(); };  // EventSource retries on its own
+  // EventSource retries on its own, unless the browser gave up on it (CLOSED): then open a new one.
+  es.onerror = () => { connected = false; paintLive(); if (es.readyState === 2) setTimeout(connect, 3000); };
 }
 
 if (document.querySelector("[data-src]")) {
@@ -77,6 +81,7 @@ if (document.querySelector("[data-src]")) {
     paintLive();
     // Fallback: if no tick for 20s (stream stuck, proxy, sleep/resume), poll anyway.
     if (Date.now() - lastTick > 20000 && Date.now() - lastRefresh > 10000) refresh();
+    if (tickES && tickES.readyState === 2 && !connectRetry) { connectRetry = true; setTimeout(() => { connectRetry = false; connect(); }, 1000); }
   }, 1000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 }
