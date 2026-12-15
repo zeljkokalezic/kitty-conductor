@@ -1267,7 +1267,14 @@ class Scheduler:
         specify run ends (agents sometimes recreate a mission mid-run), and re-adopt if the adopted one vanishes."""
         project, key = d["project"], d["key"]
         fws = self.frameworks.get(project) or [self._sk]
-        fw = self._by_name(fws, d.get("framework")) or fws[0]
+        fw = self._by_name(fws, d.get("framework")) if d.get("framework") else fws[0]
+        if fw is None:  # started for a framework the project no longer runs: never redo it on another one
+            if (project, key, "framework") not in self._gates_logged:
+                self._gates_logged.add((project, key, "framework"))
+                self.state.log(f"draft {d['id']} was started for {d['framework']}, which {project} no longer runs "
+                               f"(it runs {', '.join(f.name for f in fws)}): left as it is", level="warn",
+                               project=project, mission=key)
+            return
         first = fw.pipeline_spec().initial_phase
         # Only the draft's own framework's missions: in a project that runs both, a spec-kitty mission someone
         # creates meanwhile is never adopted by an OpenSpec draft (or the other way round).

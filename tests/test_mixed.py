@@ -181,3 +181,19 @@ def test_dashboard_shows_both_flows_and_starts_either(mixed):
     assert not r.json().get("ok")
     r = client.post("/api/approve", data={"project": p, "mission": "add-mul", "gate": "after:propose"})
     assert r.json().get("ok"), r.text
+
+
+def test_a_draft_for_a_framework_the_project_no_longer_runs_is_left_alone(mixed):
+    _app, sched, repo, _sk = mixed
+    p = repo.name
+    calls = []
+
+    async def fake_dispatch(project, mission, phase, brief=""):
+        calls.append(phase)
+    sched.dispatch_phase = fake_dispatch
+    did = sched.state.add_draft(p, "Add division", "claude", [], framework="openspec")
+    sched.frameworks[p] = [sched._sk]  # the project was pinned to spec-kitty since
+    asyncio.run(sched.draft_step(sched.state.draft(did) | {"key": f"draft-{did}", "known": [], "brief": "x"}))
+    asyncio.run(sched.draft_step(sched.state.draft(did) | {"key": f"draft-{did}", "known": [], "brief": "x"}))
+    assert calls == []  # never re-run as a spec-kitty specify
+    assert len([e for e in sched.state.events(20) if "no longer runs" in e["message"]]) == 1

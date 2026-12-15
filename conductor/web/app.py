@@ -382,10 +382,11 @@ def create_app(cfg_path: Path) -> FastAPI:
         brief = brief.strip()
         if len(brief) < 10:
             return fail("describe the mission in a sentence or more")
-        try:
-            did = await sched.start_mission(project, brief[:20000], framework.strip() or None)
-        except ValueError as e:
-            return fail(str(e))
+        framework = framework.strip() or None
+        runs = sched.framework_names(project)
+        if framework is not None and framework not in runs:  # checked before any draft exists
+            return fail(f"{project} doesn't run {framework} (it runs {', '.join(runs)})")
+        did = await sched.start_mission(project, brief[:20000], framework)
         mission = f"draft-{did}"
         return ok(draft=did, url=f"/m/{project}/{mission}/phase/{sched.spec(project, mission).initial_phase}")
 
