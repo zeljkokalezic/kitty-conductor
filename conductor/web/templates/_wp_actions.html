@@ -11,12 +11,25 @@
   <input type="hidden" name="wp" value="{{ wp }}">
 {% endmacro %}
 
+{% macro handoff_select(project, cur) %}
+  {% set esc = cfg.escalation_for(project) %}
+  <select name="agent">
+    {% for name in cfg.agents if name != cur %}
+      <option value="{{ name }}" {{ 'selected' if esc and esc.to == name }}>{{ name }}</option>
+    {% endfor %}
+  </select>
+{% endmacro %}
+
 {% macro wp_actions(c) %}
 {% set w = c.w %}{% set run = c.latest %}
         <div class="actions">
   {% if run and run.active %}
     <form data-api action="/api/runs/{{ run.id }}/stop" data-confirm="Stop run #{{ run.id }}?">
       <button class="danger">Stop</button></form>
+    {% if run.role == 'implement' and w.lane in ('claimed', 'in_progress') %}
+    <form data-api action="/api/handoff" data-confirm="Stop {{ run.agent }} and hand {{ w.wp_id }} to the chosen agent? It starts a fresh session in the same workspace with the work so far and every earlier review.">
+      {{ hidden(w.wp_id) }}{{ handoff_select(project, run.agent) }}<button title="Stop the running agent and give the WP to another one">Hand off</button></form>
+    {% endif %}
   {% else %}
     {% if w.lane == 'planned' and w.ready %}
       <form data-api action="/api/dispatch">{{ hidden(w.wp_id) }}
@@ -33,6 +46,10 @@
     {% elif (c.external or c.flag) and w.lane in ('claimed', 'in_progress') %}
       <form data-api action="/api/adopt" data-confirm="{{ 'Start a fresh session' if c.flag else 'Hand ' ~ w.wp_id ~ ' to an agent' }} in its existing workspace (with the latest review feedback)?">
         {{ hidden(w.wp_id) }}{{ agent_select('implement') }}<button>{{ 'Restart fresh' if c.flag else 'Adopt' }}</button></form>
+    {% endif %}
+    {% if w.lane in ('claimed', 'in_progress') and not (c.flag or c.external) %}
+      <form data-api action="/api/handoff" data-confirm="Hand {{ w.wp_id }} to the chosen agent? It starts a fresh session in the same workspace with the work so far and every earlier review.">
+        {{ hidden(w.wp_id) }}{{ handoff_select(project, run.agent if run else '') }}<button title="Give the WP to another agent">Hand off</button></form>
     {% endif %}
     {% if c.flag %}
       {% if run %}<form data-api action="/api/retry">{{ hidden(w.wp_id) }}

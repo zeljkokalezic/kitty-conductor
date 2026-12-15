@@ -1723,6 +1723,40 @@ class Scheduler:
                                                             f"{agent} (run #{rid}).")
         return rid
 
+    async def handoff(self, project: str, mission: str, wp: str, agent: str) -> int | None:
+        """Hand a WP the implementer is working on to another agent, on the human's say-so: the running agent (if
+        any) is stopped, and `agent` starts a fresh session in the same workspace with the work so far and every
+        earlier review. A blocked WP is unblocked to it instead. It counts as an escalation, so the new agent's
+        work is reviewed by someone else."""
+        w = next((x for x in (self.snapshots.get((project, mission)).wps if self.snapshots.get((project, mission))
+                              else []) if x.wp_id == wp), None)
+        if w is None:
+            self.flag(project, mission, wp, f"can't hand off {wp}: not found")
+            return None
+        if w.lane == "blocked":
+            return await self.unblock(project, mission, wp, agent)
+        if w.lane not in ("planned", "claimed", "in_progress"):
+            self.flag(project, mission, wp, f"can't hand off {wp}: it is {w.lane}, not being implemented")
+            return None
+        latest = self.state.latest_run(project, mission, wp)
+        if latest and latest.active:
+            await asyncio.to_thread(self.runner.stop, latest.id, f"handed off to {agent} from the dashboard")
+        prev = latest.agent if latest else "the previous agent"
+        self.state.clear_flag(project, mission, wp)
+        note = (f"Kitty Conductor: {wp} was handed over to you by the human; {prev} had it before. Before you "
+                "change anything, read what is already committed in this workspace (`git log`, `git status`)"
+                " and the feedback of every earlier review cycle. Keep what is sound and carry on. Then hand "
+                f"{wp} on for review as usual.")
+        reviews = self.prior_reviews(project, mission, wp)
+        if reviews:
+            note += "\n\nEarlier review cycles, oldest first:\n" + "\n".join(f"- {f}" for f in reviews)
+        rid = await self._dispatch(project, mission, wp, "implement", agent, "escalate", note)
+        if rid is not None:
+            self.state.log(f"handed off to {agent} (run #{rid}) from {prev}", project=project, mission=mission, wp=wp)
+            await self.history(project, mission, wp, ACTOR, f"Handed {wp} from {prev} to {agent} from the "
+                                                            f"dashboard (run #{rid}).")
+        return rid
+
     async def adopt(self, project: str, mission: str, wp: str, agent: str) -> int | None:
         """Take over a WP claimed outside the conductor, in its existing workspace."""
         return await self._dispatch(project, mission, wp, "implement", agent, "adopt",

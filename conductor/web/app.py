@@ -263,7 +263,11 @@ def create_app(cfg_path: Path) -> FastAPI:
         return tpl.TemplateResponse(request, "_wp_body.html", ctx(request, detail=detail))
 
     def chat_ctx(project: str, mission: str, wp: str) -> dict:
-        svcs = state.services(project=project, mission=mission, wp=wp, limit=10)
+        # Running ones, and ones that died on their own within the hour (their log says why); a service the human
+        # stopped is done with and goes away.
+        recent = time.time() - 3600
+        svcs = [s for s in state.services(project=project, mission=mission, wp=wp, limit=10)
+                if s["status"] == "running" or (s["status"] == "exited" and (s["ended_at"] or 0) > recent)]
         for svc in svcs:
             svc["log_tail"] = services_mod.tail(svc["log_path"], 30) if svc["log_path"] else ""
         cur = state.current_run(project, mission, wp)
@@ -569,6 +573,14 @@ def create_app(cfg_path: Path) -> FastAPI:
             return fail("unknown agent")
         state.clear_flag(project, mission, wp)
         return await _guard(sched.adopt(project, mission, wp, agent))
+
+    @app.post("/api/handoff")
+    async def api_handoff(project: str = Form(...), mission: str = Form(...), wp: str = Form(...),
+                          agent: str = Form(...)):
+        _check(project)
+        if agent not in sched.cfg.agents:
+            return fail("unknown agent")
+        return await _guard(sched.handoff(project, mission, wp, agent))
 
     @app.post("/api/retry")
     async def api_retry(project: str = Form(...), mission: str = Form(...), wp: str = Form(...)):
