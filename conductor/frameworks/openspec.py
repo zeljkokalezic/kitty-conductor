@@ -579,9 +579,27 @@ class OpenSpecFramework:
                                  f"commit {rel}/ in {project} first: the build runs on a branch made from the "
                                  "committed change")
 
+    def _share_deps(self, project: Path, wt: Path) -> None:
+        """A fresh worktree has no installed dependencies (node_modules is untracked), so agents couldn't run the
+        tests. Hard-link the project's own copy in: instant, no extra disk, and a real directory inside the worktree
+        (a symlink would point outside the folders a run may read, and `node_modules/` in .gitignore skips only
+        directories). Existing files are never replaced; the worktree's own caches stay its own. Best effort."""
+        src, dst = project / "node_modules", wt / "node_modules"
+        if not (src / ".package-lock.json").exists() or (dst / ".package-lock.json").exists():
+            return
+        dst.mkdir(exist_ok=True)
+        for cmd in (["cp", "-a", "-l", "-n"], ["cp", "-a", "-n"]):  # hard links, else (other filesystem) a copy
+            try:
+                if subprocess.run([*cmd, f"{src}/.", str(dst)], capture_output=True, timeout=600,
+                                  stdin=subprocess.DEVNULL).returncode == 0:
+                    return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
     def ensure_worktree(self, project: Path, mission: str) -> Path:
         wt = self.worktree(project, mission)
         if (wt / ".git").exists():
+            self._share_deps(project, wt)
             return wt
         self._committed(project, mission)
         meta = self._meta(project, mission)
@@ -597,6 +615,7 @@ class OpenSpecFramework:
         else:
             self._git(project, "worktree", "add", "-b", self.branch(mission), str(wt), base)
         self._set_meta(project, mission, base_branch=base, worktree=str(wt), branch=self.branch(mission))
+        self._share_deps(project, wt)
         return wt
 
     # ---- WP transitions ----------------------------------------------------------------------
@@ -803,7 +822,10 @@ class OpenSpecFramework:
     def check_workspace(self, project: Path, mission: str, wp: str) -> Path | None:
         """The change's worktree (every WP of a change is built there), where the check gate runs."""
         wt = self.worktree(project, mission)
-        return wt if (wt / ".git").exists() else None
+        if not (wt / ".git").exists():
+            return None
+        self._share_deps(project, wt)
+        return wt
 
     # ---- merge -------------------------------------------------------------------------------
     @staticmethod

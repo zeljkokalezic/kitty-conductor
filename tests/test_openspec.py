@@ -554,3 +554,18 @@ def test_check_gate_runs_in_the_change_worktree_and_retry_runs_it_again(tmp_path
     board = client.get(f"/p/board/{p}/add-mul").text
     assert f"#{third.id}</a>\n            check · kitty-conductor" in board
     assert client.get(f"/m/{p}/add-mul/wp/WP01").status_code == 200
+
+
+def test_share_deps_links_node_modules_into_the_worktree(tmp_path):
+    project, wt = tmp_path / "proj", tmp_path / "wt"
+    (project / "node_modules" / ".bin").mkdir(parents=True)
+    (project / "node_modules" / ".package-lock.json").write_text("{}")
+    (project / "node_modules" / ".bin" / "vitest").write_text("x")
+    (wt / "node_modules" / ".vite").mkdir(parents=True)  # a cache the worktree made on its own
+    OpenSpecFramework._share_deps(None, project, wt)
+    assert (wt / "node_modules" / ".bin" / "vitest").read_text() == "x"
+    assert not (wt / "node_modules").is_symlink() and (wt / "node_modules" / ".vite").is_dir()
+    OpenSpecFramework._share_deps(None, project, wt)  # idempotent
+    (tmp_path / "bare").mkdir()
+    OpenSpecFramework._share_deps(None, tmp_path / "bare", tmp_path / "wt2")  # no deps in the project: no-op
+    assert not (tmp_path / "wt2").exists()
