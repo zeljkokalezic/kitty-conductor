@@ -1,5 +1,6 @@
 projects:
 - path: /mnt/data/experiments/saltline
+  framework: openspec
 agents:
   claude-strata:
     binary: claude-strata
