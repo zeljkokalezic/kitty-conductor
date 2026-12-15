@@ -4,7 +4,11 @@
   <h2>New mission</h2>
   {# Outside the live partial: a refresh must never replace what you are typing. #}
   <form data-api data-reset action="/api/missions/new" class="new-mission">
-    <select name="project">{% for p in cfg.projects %}<option value="{{ p.name }}">{{ p.name }}{% if p.framework == 'openspec' %} (OpenSpec){% endif %}</option>{% endfor %}</select>
+    <select name="project">{% for p in cfg.projects %}<option value="{{ p.name }}">{{ p.name }}{% if p.name in mixed %} (spec-kitty + OpenSpec){% elif p.framework == 'openspec' %} (OpenSpec){% endif %}</option>{% endfor %}</select>
+    {% if mixed %}{# a project that runs both: which flow this mission takes (empty: the project's primary) #}
+    <select name="framework" title="Which flow a project with both .kittify/ and openspec/ uses for this mission">
+      <option value="">Project default</option><option value="spec-kitty">spec-kitty</option><option value="openspec">OpenSpec</option>
+    </select>{% endif %}
     <textarea name="brief" rows="2" placeholder="What should be built? A sentence or a pasted plan. The specify (or OpenSpec propose) agent takes it from there on the mission page."></textarea>
     <button>Start</button>
   </form>

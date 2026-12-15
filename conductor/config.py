@@ -113,8 +113,12 @@ class Policy(BaseModel):
 
 class ProjectCfg(BaseModel):
     path: Path
-    # spec-kitty | openspec; detected from .kittify/ or openspec/ when omitted (set it when a project has both)
-    framework: Literal["spec-kitty", "openspec"] | None = None
+    # spec-kitty | openspec | both. Omitted: every framework whose marker (.kittify/, openspec/) the project has, so
+    # a project with both runs spec-kitty missions and OpenSpec changes side by side. Naming one pins the project
+    # to it. After validation this is the primary framework: the one a new mission uses unless you pick another.
+    framework: Literal["spec-kitty", "openspec", "both"] | None = None
+    # Filled in on load: the frameworks this project runs, primary first.
+    frameworks: list[str] = Field(default_factory=list, exclude=True)
     openspec_split_threshold: int = Field(default=6, ge=1)   # fewer tasks than this: one work package
     # Test gate before review: a shell command the conductor runs in the WP's worktree after the implementer
     # hands the WP on and before any reviewer starts (for example `npm run check`). Unset: no gate.
@@ -161,7 +165,7 @@ class Config(BaseModel):
                 raise ValueError(f"routing.{role} = {name!r} is not a configured agent")
         if self.routing.implement == self.routing.review:
             raise ValueError("routing.implement and routing.review must be different agents")
-        from .frameworks import all_phase_ids, detect_framework
+        from .frameworks import all_phase_ids, detect_frameworks
         phases = all_phase_ids()
         for g in (*self.gates.pause_after, *self.gates.pause_before):
             if g not in phases:
@@ -178,7 +182,8 @@ class Config(BaseModel):
                     seen.add(cur)
                     cur = self.agents[cur].fallback
         for p in self.projects:
-            p.framework = detect_framework(p.path, p.framework)
+            p.frameworks = detect_frameworks(p.path, p.framework)
+            p.framework = p.frameworks[0]
         for name, acfg in self.agents.items():
             if acfg.escalation is not None:
                 self._check_escalation(f"agents.{name}.escalation", acfg.escalation, name,
@@ -226,7 +231,7 @@ class Config(BaseModel):
         return [n for n in dict.fromkeys(names) if n != implementer]
 
     def frameworks_in_use(self) -> set[str]:
-        return {p.framework or "spec-kitty" for p in self.projects}
+        return {f for p in self.projects for f in (p.frameworks or [p.framework or "spec-kitty"])}
 
     def resolve_fallback(self, agent: str, limited: set[str], healthy: dict[str, bool],
                          avoid: set[str] = frozenset()) -> str | None:

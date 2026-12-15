@@ -20,7 +20,7 @@ from markdown_it import MarkdownIt
 from .. import config as config_mod
 from ..agents import StreamRenderer
 from ..health import LOCAL_MODELS
-from ..frameworks import FrameworkError
+from ..frameworks import FRAMEWORKS, FrameworkError, pipeline_for
 from ..kitty import Kitty
 from ..runner import Runner
 from ..scheduler import Scheduler
@@ -176,8 +176,10 @@ def create_app(cfg_path: Path) -> FastAPI:
     def ctx(request: Request, **kw) -> dict:
         return {"request": request, "cfg": sched.cfg, "health": sched.health,
                 "spec_kitty_health": sched.spec_kitty_health, "framework_health": sched.framework_health,
-                "frameworks": {p.name: sched.fw(p.name).name for p in sched.cfg.projects},
-                "initial_phases": {p.name: sched.spec(p.name).initial_phase for p in sched.cfg.projects},
+                # Each project's frameworks, primary first (two for a project with .kittify/ and openspec/).
+                "frameworks": {p.name: sched.framework_names(p.name) for p in sched.cfg.projects},
+                "mixed": {p.name for p in sched.cfg.projects if len(sched.framework_names(p.name)) > 1},
+                "initial_phases": {name: pipeline_for(name).initial_phase for name in FRAMEWORKS},
                 "usage": sched.usage,
                 "usage_next_at": sched.usage_next_at, "limited": sched.limited, **kw}
 
@@ -218,7 +220,7 @@ def create_app(cfg_path: Path) -> FastAPI:
             head = body[:600].lower()
             verdict = "approved" if ("approved" in head and "changes" not in head) else "changes requested"
             out.append({"name": f.stem, "path": f, "at": f.stat().st_mtime, "body": body, "verdict": verdict,
-                        "source": "conductor" if sched.reviews_dir in f.parents else sched.fw(project).name})
+                        "source": "conductor" if sched.reviews_dir in f.parents else sched.fw(project, mission).name})
         return out
 
     # ---- pages ---------------------------------------------------------------
@@ -234,7 +236,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     @app.get("/m/{project}/{mission}/wp/{wp}", response_class=HTMLResponse)
     async def wp_page(request: Request, project: str, mission: str, wp: str, run: int | None = None):
         await wp_or_404(project, mission, wp)
-        detail = await asyncio.to_thread(sched.fw(project).wp_detail, sched.project_path(project), mission, wp)
+        detail = await asyncio.to_thread(sched.fw(project, mission).wp_detail, sched.project_path(project), mission, wp)
         runs = state.runs(project=project, mission=mission, wp=wp, limit=1)
         selected = run or (runs[0].id if runs else None)
         return tpl.TemplateResponse(request, "wp.html", ctx(
@@ -250,7 +252,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     @app.get("/p/wp/{project}/{mission}/{wp}/info", response_class=HTMLResponse)
     async def p_wp_info(request: Request, project: str, mission: str, wp: str):
         w = await wp_or_404(project, mission, wp)
-        detail = await asyncio.to_thread(sched.fw(project).wp_detail, sched.project_path(project), mission, wp)
+        detail = await asyncio.to_thread(sched.fw(project, mission).wp_detail, sched.project_path(project), mission, wp)
         return tpl.TemplateResponse(request, "_wp_info.html", ctx(
             request, project=project, mission=mission, c=card(project, mission, w, state.flags(project, mission)),
             w=w, detail=detail, reviews=reviews(project, mission, wp)))
@@ -259,7 +261,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def p_wp_body(request: Request, project: str, mission: str, wp: str):
         """The WP file itself (spec + Activity Log). Live so new Activity Log lines appear without a reload."""
         await wp_or_404(project, mission, wp)
-        detail = await asyncio.to_thread(sched.fw(project).wp_detail, sched.project_path(project), mission, wp)
+        detail = await asyncio.to_thread(sched.fw(project, mission).wp_detail, sched.project_path(project), mission, wp)
         return tpl.TemplateResponse(request, "_wp_body.html", ctx(request, detail=detail))
 
     def chat_ctx(project: str, mission: str, wp: str) -> dict:
@@ -268,9 +270,9 @@ def create_app(cfg_path: Path) -> FastAPI:
             svc["log_tail"] = services_mod.tail(svc["log_path"], 30) if svc["log_path"] else ""
         cur = state.current_run(project, mission, wp)
         decisions = []
-        if sched.is_phase(project, wp):  # open Decision Moments for this phase, as answer cards above the composer
-            roles = sched.spec(project).phase_roles
-            decisions = [d for d in sched.fw(project).decisions(sched.project_path(project), mission)
+        if sched.is_phase(project, wp, mission):  # open Decision Moments for this phase, as answer cards above the composer
+            roles = sched.spec(project, mission).phase_roles
+            decisions = [d for d in sched.fw(project, mission).decisions(sched.project_path(project), mission)
                          if d["origin"] == wp or d["origin"] not in roles]
             pending = [m["text"] for m in state.messages(project=project, mission=mission, wp=wp, limit=20)
                        if m["status"] == "pending"]
@@ -289,7 +291,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def subject_or_404(project: str, mission: str, key: str):
         """A WP, or a mission phase (whose runs and chat are keyed by the phase name)."""
         _check(project)
-        if sched.is_phase(project, key):
+        if sched.is_phase(project, key, mission):
             return None
         return await wp_or_404(project, mission, key)
 
@@ -308,29 +310,29 @@ def create_app(cfg_path: Path) -> FastAPI:
         enabled, ap_state = state.autopilot(project, mission)
         return tpl.TemplateResponse(request, "_pipeline.html", ctx(
             request, project=project, mission=mission, view=view, autopilot=enabled, ap_state=ap_state,
-            gate_label=pl.gate_label(view["gate"], sched.spec(project)) if view["gate"] else None,
-            framework=sched.fw(project).name, last_label=sched.spec(project).phases[-1].label))
+            gate_label=pl.gate_label(view["gate"], sched.spec(project, mission)) if view["gate"] else None,
+            framework=sched.fw(project, mission).name, last_label=sched.spec(project, mission).phases[-1].label))
 
     @app.get("/m/{project}/{mission}/phase/{phase}", response_class=HTMLResponse)
     async def phase_page(request: Request, project: str, mission: str, phase: str, run: int | None = None):
         _check(project)
-        if not sched.is_phase(project, phase):
+        if not sched.is_phase(project, phase, mission):
             raise HTTPException(404, f"unknown phase {phase}")
         runs = state.runs(project=project, mission=mission, wp=phase, limit=1)
         selected = run or (runs[0].id if runs else None)
         return tpl.TemplateResponse(request, "phase.html", ctx(
-            request, project=project, mission=mission, wp=phase, phase=phase, label=sched.spec(project).labels[phase],
+            request, project=project, mission=mission, wp=phase, phase=phase, label=sched.spec(project, mission).labels[phase],
             selected=selected, follow=run is None, draft=mission.startswith("draft-")))
 
     def _artifact(project: str, mission: str, phase: str) -> dict | None:
-        return sched.fw(project).phase_artifact(sched.project_path(project), mission, phase)
+        return sched.fw(project, mission).phase_artifact(sched.project_path(project), mission, phase)
 
     @app.get("/p/phase/{project}/{mission}/{phase}/info", response_class=HTMLResponse)
     async def p_phase_info(request: Request, project: str, mission: str, phase: str):
         _check(project)
-        if not sched.is_phase(project, phase):
+        if not sched.is_phase(project, phase, mission):
             raise HTTPException(404)
-        fw, sp, path = sched.fw(project), sched.spec(project), sched.project_path(project)
+        fw, sp, path = sched.fw(project, mission), sched.spec(project, mission), sched.project_path(project)
         view = await sched.pipeline(project, mission)
         ph = next(x for x in view["phases"] if x["phase"] == phase)
         decisions = fw.decisions(path, mission, None)
@@ -362,7 +364,7 @@ def create_app(cfg_path: Path) -> FastAPI:
     async def api_approve(project: str = Form(...), mission: str = Form(...), gate: str = Form(...)):
         _check(project)
         when, _, phase = gate.partition(":")
-        if when not in ("after", "before") or phase not in sched.spec(project).ids:
+        if when not in ("after", "before") or phase not in sched.spec(project, mission).ids:
             return fail(f"unknown gate {gate}")
         await sched.approve(project, mission, gate)
         return ok()
@@ -374,21 +376,26 @@ def create_app(cfg_path: Path) -> FastAPI:
         return ok()
 
     @app.post("/api/missions/new")
-    async def api_new_mission(project: str = Form(...), brief: str = Form(...)):
+    async def api_new_mission(project: str = Form(...), brief: str = Form(...), framework: str = Form("")):
+        """`framework` picks spec-kitty or OpenSpec in a project that runs both; empty: the project's primary."""
         _check(project)
         brief = brief.strip()
         if len(brief) < 10:
             return fail("describe the mission in a sentence or more")
-        did = await sched.start_mission(project, brief[:20000])
-        return ok(draft=did, url=f"/m/{project}/draft-{did}/phase/{sched.spec(project).initial_phase}")
+        try:
+            did = await sched.start_mission(project, brief[:20000], framework.strip() or None)
+        except ValueError as e:
+            return fail(str(e))
+        mission = f"draft-{did}"
+        return ok(draft=did, url=f"/m/{project}/{mission}/phase/{sched.spec(project, mission).initial_phase}")
 
     @app.post("/api/phase/run")
     async def api_phase_run(project: str = Form(...), mission: str = Form(...), phase: str = Form(...)):
         """Start a phase by hand (autopilot off, or after a stop)."""
         _check(project)
-        if not sched.is_phase(project, phase):
+        if not sched.is_phase(project, phase, mission):
             return fail(f"unknown phase {phase}")
-        if phase in sched.spec(project).auto_phases:  # the conductor does it itself (OpenSpec's local merge)
+        if phase in sched.spec(project, mission).auto_phases:  # the conductor does it itself (OpenSpec's local merge)
             state.clear_flag(project, mission, phase)
             done = await sched.run_auto_phase(project, mission, phase)
             if done is None:
@@ -467,7 +474,8 @@ def create_app(cfg_path: Path) -> FastAPI:
         enabled, ap_state = state.autopilot(project, mission)
         cards = {w.wp_id: card(project, mission, w, flags) for w in snap.wps}
         return tpl.TemplateResponse(request, "_board.html", ctx(
-            request, project=project, mission=mission, snap=snap, cards=cards, autopilot=enabled,
+            request, project=project, mission=mission, framework=sched.fw(project, mission).name, snap=snap,
+            cards=cards, autopilot=enabled,
             ap_state=ap_state, events=state.events(30, project, mission),
             project_path=sched.project_path(project)))
 

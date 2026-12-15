@@ -40,11 +40,17 @@ def test_framework_is_detected_from_the_marker_directory(tmp_path):
     assert cfg.frameworks_in_use() == {"spec-kitty", "openspec"}
 
 
-def test_both_markers_need_an_explicit_framework(tmp_path):
+def test_both_markers_run_both_frameworks_unless_one_is_pinned(tmp_path):
     both = project(tmp_path, "both", ".kittify", "openspec")
-    with pytest.raises(ValidationError, match="set `framework: spec-kitty`"):
-        make_cfg(ProjectCfg(path=both))
-    assert make_cfg(ProjectCfg(path=both, framework="openspec")).projects[0].framework == "openspec"
+    p = make_cfg(ProjectCfg(path=both)).projects[0]
+    assert p.frameworks == ["spec-kitty", "openspec"] and p.framework == "spec-kitty"  # primary first
+    assert make_cfg(ProjectCfg(path=both, framework="both")).projects[0].frameworks == ["spec-kitty", "openspec"]
+    pinned = make_cfg(ProjectCfg(path=both, framework="openspec")).projects[0]
+    assert pinned.framework == "openspec" and pinned.frameworks == ["openspec"]
+    sk = project(tmp_path, "sk", ".kittify")
+    with pytest.raises(ValidationError, match="`framework: both` needs openspec/"):
+        make_cfg(ProjectCfg(path=sk, framework="both"))
+    assert "frameworks" not in ProjectCfg(path=both).model_dump()  # computed, never written back
 
 
 def test_neither_marker_or_a_wrong_explicit_framework_is_an_error(tmp_path):
