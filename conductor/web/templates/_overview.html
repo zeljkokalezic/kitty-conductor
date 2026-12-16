@@ -1,7 +1,8 @@
 {% from "_runs.html" import runs_table %}
 <section>
   {% for d in drafts %}
-    <div class="draft">{{ 'Proposing' if frameworks.get(d.project) == 'openspec' else 'Specifying' }} (draft {{ d.id }}, {{ d.created_at|ago }}): <a href="/m/{{ d.project }}/{{ d.key }}/phase/{{ initial_phases.get(d.project, 'specify') }}">{{ d.brief[:120] }}{{ '…' if d.brief|length > 120 }}</a></div>
+    {% set dfw = d.framework or (frameworks.get(d.project) or ['spec-kitty'])[0] %}
+    <div class="draft">{{ 'Proposing' if dfw == 'openspec' else 'Specifying' }} (draft {{ d.id }}, {{ d.created_at|ago }}{% if d.project in mixed %}, {{ 'OpenSpec' if dfw == 'openspec' else 'spec-kitty' }}{% endif %}): <a href="/m/{{ d.project }}/{{ d.key }}/phase/{{ initial_phases.get(dfw, 'specify') }}">{{ d.brief[:120] }}{{ '…' if d.brief|length > 120 }}</a></div>
   {% endfor %}
 </section>
 
@@ -22,7 +23,7 @@
       <tr>
         <td class="muted">{{ r.project }}</td>
         <td><a href="/m/{{ r.project }}/{{ slug }}">{{ r.mission.friendly_name or slug }}</a>
-          <div class="sub mono">{{ slug }}{% if r.mission.framework == 'openspec' %} <span class="badge">OpenSpec</span>{% endif %}{% if r.mission.archived %} <span class="badge">archived</span>{% endif %}</div></td>
+          <div class="sub mono">{{ slug }}{% if r.mission.framework == 'openspec' %} <span class="badge">OpenSpec</span>{% elif r.project in mixed %} <span class="badge">spec-kitty</span>{% endif %}{% if r.mission.archived %} <span class="badge">archived</span>{% endif %}</div></td>
         {% for label, lanes in columns %}
           {% set n = namespace(v=0) %}
           {% if r.snap %}{% for l in lanes %}{% set n.v = n.v + (r.snap.summary.get(l) or 0) %}{% endfor %}{% endif %}

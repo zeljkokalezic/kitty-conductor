@@ -443,17 +443,27 @@ How the pipeline works:
 ## OpenSpec projects
 A project can use [OpenSpec](https://github.com/Fission-AI/OpenSpec) instead of spec-kitty. The conductor
 detects the framework from the project's marker directory (`.kittify/` for spec-kitty, `openspec/` for
-OpenSpec), so one `conductor.yaml` can mix both. When a repo has both, set it on the project:
+OpenSpec), so one `conductor.yaml` can mix both, and one repo can have both:
 
 ```yaml
 projects:
   - path: /path/to/game            # .kittify/ → spec-kitty
   - path: /path/to/service         # openspec/ → OpenSpec
-    framework: openspec            # only needed when both marker directories exist
     openspec_split_threshold: 6    # tasks needed before a change is split into one WP per section
+  - path: /path/to/app             # .kittify/ and openspec/ → both, side by side
+  - path: /path/to/legacy          # both marker directories, but only OpenSpec's changes run here
+    framework: openspec            # spec-kitty | openspec | both (omitted: every marker present)
 
 openspec: openspec                 # the CLI (npm install -g @fission-ai/openspec), checked on /p/health
 ```
+
+**A project with both.** Its spec-kitty missions (`kitty-specs/`) and OpenSpec changes
+(`openspec/changes/`) are listed together on the overview, each with its framework's badge, and each runs
+through its own framework's pipeline, lanes, gates and agent prompts. The New mission form gets a flow
+picker (*Project default* is spec-kitty, the first framework the project has). If both frameworks have a
+mission with the same name, the conductor follows the spec-kitty one and logs a warning: rename one to run
+both. Phases still run one at a time per project, whichever framework they belong to, since they share the
+main checkout.
 
 Set the project up with `openspec init --tools claude --scope project` (add `antigravity` for agy, `codex` for Codex), so its
 skills live in the repo. An OpenSpec change runs through a shorter pipeline:

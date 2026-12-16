@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS drafts (         -- a mission being specified, before
   project TEXT NOT NULL, brief TEXT NOT NULL, agent TEXT NOT NULL,
   known TEXT NOT NULL,                      -- JSON list of mission slugs that existed before
   mission TEXT,                             -- the real slug once adopted
-  created_at REAL NOT NULL, adopted_at REAL
+  created_at REAL NOT NULL, adopted_at REAL,
+  framework TEXT                            -- spec-kitty | openspec (NULL: the project's primary)
 );
 CREATE TABLE IF NOT EXISTS approvals (      -- gates the human approved on the dashboard
   project TEXT NOT NULL, mission TEXT NOT NULL, gate TEXT NOT NULL,   -- after:specify | before:merge ...
@@ -169,6 +170,10 @@ class State:
             cols = {r[1] for r in self._db.execute("PRAGMA table_info(messages)")}
             if "files" not in cols:
                 self._db.execute("ALTER TABLE messages ADD COLUMN files TEXT")
+            # ... and before a project could run both frameworks (a draft records the one it was started for).
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(drafts)")}
+            if "framework" not in cols:
+                self._db.execute("ALTER TABLE drafts ADD COLUMN framework TEXT")
 
     def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -264,9 +269,13 @@ class State:
 
     # ---- activity feed -----------------------------------------------------
     # ---- drafts and gates -----------------------------------------------------
-    def add_draft(self, project: str, brief: str, agent: str, known: list[str]) -> int:
-        return self._x("INSERT INTO drafts (project, brief, agent, known, created_at) VALUES (?,?,?,?,?)",
-                       (project, brief, agent, json.dumps(known), time.time()))
+    def add_draft(self, project: str, brief: str, agent: str, known: list[str], framework: str | None = None) -> int:
+        return self._x("INSERT INTO drafts (project, brief, agent, known, created_at, framework) VALUES (?,?,?,?,?,?)",
+                       (project, brief, agent, json.dumps(known), time.time(), framework))
+
+    def draft(self, draft_id: int) -> dict | None:
+        rows = self._q("SELECT id, project, mission, framework FROM drafts WHERE id = ?", (draft_id,))
+        return dict(rows[0]) if rows else None
 
     def drafts(self, *, pending: bool | None = None, project: str | None = None) -> list[dict]:
         where, args = [], []
